@@ -74,7 +74,10 @@ struct SourceUi {
 
 impl Default for SourceUi {
     fn default() -> Self {
-        SourceUi { sel: SourceSel::Default, custom_ip: String::new() }
+        SourceUi {
+            sel: SourceSel::Default,
+            custom_ip: String::new(),
+        }
     }
 }
 
@@ -94,8 +97,15 @@ fn gather_ifaces() -> Vec<IfaceChoice> {
         let display = addrs.iter().find(|a| a.is_ipv4()).unwrap_or(&addrs[0]);
         out.push(IfaceChoice {
             // On Windows `name` is the adapter GUID; the friendly name is "Wi-Fi".
-            label: format!("{} ({display})", itf.friendly_name.as_deref().unwrap_or(&itf.name)),
-            source: util::IfaceSource { name: itf.name.clone(), index: itf.index, addrs },
+            label: format!(
+                "{} ({display})",
+                itf.friendly_name.as_deref().unwrap_or(&itf.name)
+            ),
+            source: util::IfaceSource {
+                name: itf.name.clone(),
+                index: itf.index,
+                addrs,
+            },
         });
     }
     out.sort_by(|a, b| a.label.cmp(&b.label));
@@ -108,18 +118,21 @@ fn source_selector(ui: &mut egui::Ui, id: &str, src: &mut SourceUi, ifaces: &[If
         ui.label("Source:");
         let selected = match src.sel {
             SourceSel::Default => "Default (system routing)".to_string(),
-            SourceSel::Iface(i) => {
-                ifaces.get(i).map(|c| c.label.clone()).unwrap_or_else(|| "?".to_string())
-            }
+            SourceSel::Iface(i) => ifaces
+                .get(i)
+                .map(|c| c.label.clone())
+                .unwrap_or_else(|| "?".to_string()),
             SourceSel::CustomIp => "Custom IP…".to_string(),
         };
-        egui::ComboBox::from_id_salt(id.to_string()).selected_text(selected).show_ui(ui, |ui| {
-            ui.selectable_value(&mut src.sel, SourceSel::Default, "Default (system routing)");
-            for (i, choice) in ifaces.iter().enumerate() {
-                ui.selectable_value(&mut src.sel, SourceSel::Iface(i), &choice.label);
-            }
-            ui.selectable_value(&mut src.sel, SourceSel::CustomIp, "Custom IP…");
-        });
+        egui::ComboBox::from_id_salt(id.to_string())
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut src.sel, SourceSel::Default, "Default (system routing)");
+                for (i, choice) in ifaces.iter().enumerate() {
+                    ui.selectable_value(&mut src.sel, SourceSel::Iface(i), &choice.label);
+                }
+                ui.selectable_value(&mut src.sel, SourceSel::CustomIp, "Custom IP…");
+            });
     });
     if src.sel == SourceSel::CustomIp {
         ui.horizontal(|ui| {
@@ -150,9 +163,13 @@ fn source_config(src: &SourceUi, ifaces: &[IfaceChoice]) -> Result<util::SourceC
         }),
         SourceSel::CustomIp => {
             let text = src.custom_ip.trim();
-            let ip =
-                text.parse::<IpAddr>().map_err(|_| format!("invalid source IP: {text:?}"))?;
-            Ok(util::SourceConfig { ip: Some(ip), iface: None })
+            let ip = text
+                .parse::<IpAddr>()
+                .map_err(|_| format!("invalid source IP: {text:?}"))?;
+            Ok(util::SourceConfig {
+                ip: Some(ip),
+                iface: None,
+            })
         }
     }
 }
@@ -330,7 +347,11 @@ impl RustyToolsApp {
             [logo_size, logo_size],
             &crate::logo::render_rgba(logo_size as u32),
         );
-        let logo_tex = Some(cc.egui_ctx.load_texture("logo", logo_image, egui::TextureOptions::LINEAR));
+        let logo_tex = Some(cc.egui_ctx.load_texture(
+            "logo",
+            logo_image,
+            egui::TextureOptions::LINEAR,
+        ));
         let (tx, rx) = channel();
         Self {
             tab: Tab::Ping,
@@ -403,32 +424,32 @@ impl RustyToolsApp {
             // Choosing the source is the point of the packet page.
             .default_open(which == Tab::Packet)
             .show(ui, |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                let src = match which {
-                    Tab::Ping => &mut self.ping_source,
-                    Tab::Traceroute => &mut self.trace_source,
-                    Tab::Packet => &mut self.packet_source,
-                    _ => &mut self.dns_source,
-                };
-                source_selector(ui, id, src, &self.ifaces);
-                if which == Tab::Dns {
-                    ui.weak("Applies to custom DNS servers only.");
-                }
-                if ui.small_button("🔄 Refresh interface list").clicked() {
-                    self.ifaces = gather_ifaces();
-                    for src in [
-                        &mut self.ping_source,
-                        &mut self.trace_source,
-                        &mut self.dns_source,
-                        &mut self.packet_source,
-                    ] {
-                        if matches!(src.sel, SourceSel::Iface(i) if i >= self.ifaces.len()) {
-                            src.sel = SourceSel::Default;
+                ui.add_enabled_ui(enabled, |ui| {
+                    let src = match which {
+                        Tab::Ping => &mut self.ping_source,
+                        Tab::Traceroute => &mut self.trace_source,
+                        Tab::Packet => &mut self.packet_source,
+                        _ => &mut self.dns_source,
+                    };
+                    source_selector(ui, id, src, &self.ifaces);
+                    if which == Tab::Dns {
+                        ui.weak("Applies to custom DNS servers only.");
+                    }
+                    if ui.small_button("🔄 Refresh interface list").clicked() {
+                        self.ifaces = gather_ifaces();
+                        for src in [
+                            &mut self.ping_source,
+                            &mut self.trace_source,
+                            &mut self.dns_source,
+                            &mut self.packet_source,
+                        ] {
+                            if matches!(src.sel, SourceSel::Iface(i) if i >= self.ifaces.len()) {
+                                src.sel = SourceSel::Default;
+                            }
                         }
                     }
-                }
+                });
             });
-        });
     }
 
     fn drain_events(&mut self) {

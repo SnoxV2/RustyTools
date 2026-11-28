@@ -9,7 +9,11 @@ impl RustyToolsApp {
             | traceroute::TraceEvent::Hops { target, .. }
             | traceroute::TraceEvent::Sample { target, .. } => target.clone(),
         };
-        let state = match self.trace_targets_state.iter_mut().find(|s| s.target == target_name) {
+        let state = match self
+            .trace_targets_state
+            .iter_mut()
+            .find(|s| s.target == target_name)
+        {
             Some(s) => s,
             None => {
                 self.trace_targets_state.push(TraceTargetState {
@@ -33,7 +37,11 @@ impl RustyToolsApp {
                             .find(|r| r.info.hop == info.hop && r.info.ip == info.ip)
                             .map(|r| (r.stats.clone(), r.prev_rtt));
                         let (stats, prev_rtt) = recycled.unwrap_or_default();
-                        HopRow { info, stats, prev_rtt }
+                        HopRow {
+                            info,
+                            stats,
+                            prev_rtt,
+                        }
                     })
                     .collect();
             }
@@ -41,9 +49,7 @@ impl RustyToolsApp {
                 if let Some(row) = state.hops.iter_mut().find(|r| r.info.hop == hop) {
                     match status {
                         ProbeStatus::Ok { rtt } => {
-                            let jitter = row
-                                .prev_rtt
-                                .map(|p| rtt.abs_diff(p));
+                            let jitter = row.prev_rtt.map(|p| rtt.abs_diff(p));
                             row.prev_rtt = Some(rtt);
                             row.stats.record_ok(rtt, jitter);
                         }
@@ -104,107 +110,115 @@ impl RustyToolsApp {
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.heading("Trace (MTR-style)");
-            ui.add_space(6.0);
-            ui.label("Targets (one IP or FQDN per line):");
-            multiline_input(ui, &mut self.trace_targets_text, !running, 8, "8.8.8.8\ngoogle.com");
-            ui.add_space(6.0);
-            egui::Grid::new("trace_params").num_columns(2).show(ui, |ui| {
-                ui.label("Max hops:");
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::DragValue::new(&mut self.config.trace_max_hops).range(1..=64),
-                    )
-                    .changed()
-                {
-                    self.config_dirty = true;
-                }
-                ui.end_row();
-                ui.label("Probe interval (s):");
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::DragValue::new(&mut self.config.trace_interval_s)
-                            .range(0.1..=3600.0)
-                            .speed(0.1)
-                            .fixed_decimals(1),
-                    )
-                    .changed()
-                {
-                    self.config_dirty = true;
-                }
-                ui.end_row();
-                ui.label("Probe timeout (s):");
-                if ui
-                    .add_enabled(
-                        !running,
-                        egui::DragValue::new(&mut self.config.trace_timeout_s)
-                            .range(0.1..=60.0)
-                            .speed(0.1)
-                            .fixed_decimals(1),
-                    )
-                    .changed()
-                {
-                    self.config_dirty = true;
-                }
-                ui.end_row();
-            });
-            if ui
-                .add_enabled(
+                ui.add_space(6.0);
+                ui.heading("Trace (MTR-style)");
+                ui.add_space(6.0);
+                ui.label("Targets (one IP or FQDN per line):");
+                multiline_input(
+                    ui,
+                    &mut self.trace_targets_text,
                     !running,
-                    egui::Checkbox::new(
-                        &mut self.config.trace_resolve_names,
-                        "Resolve hop hostnames",
-                    ),
-                )
-                .changed()
-            {
-                self.config_dirty = true;
-            }
-            self.advanced_source_ui(ui, "trace_source", Tab::Traceroute, !running);
-            ui.add_space(10.0);
-
-            if running {
+                    8,
+                    "8.8.8.8\ngoogle.com",
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("trace_params")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Max hops:");
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::DragValue::new(&mut self.config.trace_max_hops).range(1..=64),
+                            )
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        ui.end_row();
+                        ui.label("Probe interval (s):");
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::DragValue::new(&mut self.config.trace_interval_s)
+                                    .range(0.1..=3600.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        ui.end_row();
+                        ui.label("Probe timeout (s):");
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::DragValue::new(&mut self.config.trace_timeout_s)
+                                    .range(0.1..=60.0)
+                                    .speed(0.1)
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        ui.end_row();
+                    });
                 if ui
-                    .add_sized([ui.available_width(), 32.0], egui::Button::new("⏹ Stop"))
+                    .add_enabled(
+                        !running,
+                        egui::Checkbox::new(
+                            &mut self.config.trace_resolve_names,
+                            "Resolve hop hostnames",
+                        ),
+                    )
+                    .changed()
+                {
+                    self.config_dirty = true;
+                }
+                self.advanced_source_ui(ui, "trace_source", Tab::Traceroute, !running);
+                ui.add_space(10.0);
+
+                if running {
+                    if ui
+                        .add_sized([ui.available_width(), 32.0], egui::Button::new("⏹ Stop"))
+                        .clicked()
+                    {
+                        if let Some(session) = &self.trace_session {
+                            session.stop();
+                        }
+                    }
+                } else if ui
+                    .add_sized([ui.available_width(), 32.0], egui::Button::new("▶ Start"))
                     .clicked()
                 {
-                    if let Some(session) = &self.trace_session {
-                        session.stop();
+                    self.start_trace();
+                }
+
+                if let Some(err) = &self.trace_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(crate::theme::DANGER, err);
+                }
+
+                ui.add_space(10.0);
+                if ui
+                    .add_enabled(!running, egui::Button::new("✖ Clear results"))
+                    .on_disabled_hover_text("Stop the running session first")
+                    .clicked()
+                {
+                    self.trace_targets_state.clear();
+                }
+                self.delete_logs_ui(ui, "traceroute", !running);
+
+                if let Some(session) = &self.trace_session {
+                    ui.add_space(10.0);
+                    ui.label("Log files:");
+                    for path in &session.log_files {
+                        ui.monospace(path.display().to_string());
                     }
                 }
-            } else if ui
-                .add_sized([ui.available_width(), 32.0], egui::Button::new("▶ Start"))
-                .clicked()
-            {
-                self.start_trace();
-            }
-
-            if let Some(err) = &self.trace_error {
-                ui.add_space(6.0);
-                ui.colored_label(crate::theme::DANGER, err);
-            }
-
-            ui.add_space(10.0);
-            if ui
-                .add_enabled(!running, egui::Button::new("✖ Clear results"))
-                .on_disabled_hover_text("Stop the running session first")
-                .clicked()
-            {
-                self.trace_targets_state.clear();
-            }
-            self.delete_logs_ui(ui, "traceroute", !running);
-
-            if let Some(session) = &self.trace_session {
-                ui.add_space(10.0);
-                ui.label("Log files:");
-                for path in &session.log_files {
-                    ui.monospace(path.display().to_string());
-                }
-            }
-        });
+            });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);

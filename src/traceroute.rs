@@ -39,7 +39,11 @@ pub enum TraceEvent {
     /// Discovered path (sent again when hostnames are resolved).
     Hops { target: String, hops: Vec<HopInfo> },
     /// One probe result for one hop (full details go to the CSV log).
-    Sample { target: String, hop: u8, status: ProbeStatus },
+    Sample {
+        target: String,
+        hop: u8,
+        status: ProbeStatus,
+    },
 }
 
 type ChildMap = Arc<Mutex<HashMap<u64, Child>>>;
@@ -94,8 +98,12 @@ pub fn start(
         let safe = util::sanitize_filename(&target);
         let discovery_path = dir.join(format!("discovery_{stamp}_{safe}.log"));
         let csv_path = dir.join(format!("mtr_{stamp}_{safe}.csv"));
-        let discovery_file = File::create(&discovery_path)
-            .map_err(|e| format!("failed to create log file {}: {e}", discovery_path.display()))?;
+        let discovery_file = File::create(&discovery_path).map_err(|e| {
+            format!(
+                "failed to create log file {}: {e}",
+                discovery_path.display()
+            )
+        })?;
         let mut csv_file = File::create(&csv_path)
             .map_err(|e| format!("failed to create log file {}: {e}", csv_path.display()))?;
         let _ = writeln!(csv_file, "timestamp;target;hop;ip;seq;status;rtt_ms");
@@ -120,7 +128,12 @@ pub fn start(
         }));
     }
 
-    Ok(TraceSession { stop, children, handles, log_files })
+    Ok(TraceSession {
+        stop,
+        children,
+        handles,
+        log_files,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -135,7 +148,10 @@ fn target_worker(
     tx: Sender<Event>,
 ) {
     let status = |message: String| {
-        let _ = tx.send(Event::Trace(TraceEvent::Status { target: target.clone(), message }));
+        let _ = tx.send(Event::Trace(TraceEvent::Status {
+            target: target.clone(),
+            message,
+        }));
     };
 
     let target_ip = match util::resolve_host(&target) {
@@ -223,11 +239,16 @@ fn target_worker(
                 break;
             }
             if let Some(ip) = info.ip {
-                info.hostname = dns_lookup::lookup_addr(&ip).ok().filter(|h| *h != ip.to_string());
+                info.hostname = dns_lookup::lookup_addr(&ip)
+                    .ok()
+                    .filter(|h| *h != ip.to_string());
             }
         }
     }
-    let _ = tx.send(Event::Trace(TraceEvent::Hops { target: target.clone(), hops: infos.clone() }));
+    let _ = tx.send(Event::Trace(TraceEvent::Hops {
+        target: target.clone(),
+        hops: infos.clone(),
+    }));
 
     let responding = infos.iter().filter(|i| i.ip.is_some()).count();
     status(format!(
@@ -287,7 +308,10 @@ fn hop_worker(
             ),
             ProbeStatus::Timeout => format!("{timestamp};{target};{hop};{ip};{seq};TIMEOUT;"),
             ProbeStatus::Error(msg) => {
-                format!("{timestamp};{target};{hop};{ip};{seq};ERROR: {};", msg.replace(';', ","))
+                format!(
+                    "{timestamp};{target};{hop};{ip};{seq};ERROR: {};",
+                    msg.replace(';', ",")
+                )
             }
         };
         if let Ok(mut file) = csv.lock() {
@@ -295,7 +319,11 @@ fn hop_worker(
             let _ = file.flush();
         }
 
-        let _ = tx.send(Event::Trace(TraceEvent::Sample { target: target.clone(), hop, status }));
+        let _ = tx.send(Event::Trace(TraceEvent::Sample {
+            target: target.clone(),
+            hop,
+            status,
+        }));
     });
 }
 
@@ -305,7 +333,12 @@ fn hop_worker(
 fn build_hop_infos(hops: &BTreeMap<u8, Option<IpAddr>>, target_ip: IpAddr) -> Vec<HopInfo> {
     let mut infos: Vec<HopInfo> = hops
         .iter()
-        .map(|(hop, ip)| HopInfo { hop: *hop, ip: *ip, hostname: None, is_destination: *ip == Some(target_ip) })
+        .map(|(hop, ip)| HopInfo {
+            hop: *hop,
+            ip: *ip,
+            hostname: None,
+            is_destination: *ip == Some(target_ip),
+        })
         .collect();
     // Discovery stops at the destination: drop anything traceroute printed
     // after it (some implementations keep probing).
@@ -313,7 +346,12 @@ fn build_hop_infos(hops: &BTreeMap<u8, Option<IpAddr>>, target_ip: IpAddr) -> Ve
         infos.truncate(pos + 1);
     } else {
         let next = infos.last().map(|i| i.hop.saturating_add(1)).unwrap_or(1);
-        infos.push(HopInfo { hop: next, ip: Some(target_ip), hostname: None, is_destination: true });
+        infos.push(HopInfo {
+            hop: next,
+            ip: Some(target_ip),
+            hostname: None,
+            is_destination: true,
+        });
     }
     infos
 }
@@ -424,7 +462,12 @@ fn traceroute_commands(
         // installed (no source options; hop probing still honors them).
         (
             "tracepath".to_string(),
-            vec!["-n".to_string(), "-m".to_string(), max_hops.to_string(), target.to_string()],
+            vec![
+                "-n".to_string(),
+                "-m".to_string(),
+                max_hops.to_string(),
+                target.to_string(),
+            ],
         ),
     ]
 }
@@ -445,21 +488,36 @@ mod tests {
             Some((1, ip("192.168.1.254")))
         );
         assert_eq!(
-            parse_hop_line("  2     *        *        *     Délai d'attente de la demande dépassé."),
+            parse_hop_line(
+                "  2     *        *        *     Délai d'attente de la demande dépassé."
+            ),
             Some((2, None))
         );
         assert_eq!(
-            parse_hop_line("  1  192.168.1.254  rapports\u{a0}: Impossible de joindre l'hôte de destination."),
+            parse_hop_line(
+                "  1  192.168.1.254  rapports\u{a0}: Impossible de joindre l'hôte de destination."
+            ),
             Some((1, ip("192.168.1.254")))
         );
         assert_eq!(
-            parse_hop_line("Détermination de l'itinéraire vers 8.8.8.8 avec un maximum de 30 sauts."),
+            parse_hop_line(
+                "Détermination de l'itinéraire vers 8.8.8.8 avec un maximum de 30 sauts."
+            ),
             None
         );
         // Unix traceroute and tracepath.
-        assert_eq!(parse_hop_line(" 3  10.0.0.1  1.2 ms  1.1 ms  1.0 ms"), Some((3, ip("10.0.0.1"))));
-        assert_eq!(parse_hop_line("traceroute to 8.8.8.8 (8.8.8.8), 30 hops max"), None);
-        assert_eq!(parse_hop_line(" 1:  192.168.1.1   0.5ms"), Some((1, ip("192.168.1.1"))));
+        assert_eq!(
+            parse_hop_line(" 3  10.0.0.1  1.2 ms  1.1 ms  1.0 ms"),
+            Some((3, ip("10.0.0.1")))
+        );
+        assert_eq!(
+            parse_hop_line("traceroute to 8.8.8.8 (8.8.8.8), 30 hops max"),
+            None
+        );
+        assert_eq!(
+            parse_hop_line(" 1:  192.168.1.1   0.5ms"),
+            Some((1, ip("192.168.1.1")))
+        );
         assert_eq!(parse_hop_line(" 1?: [LOCALHOST]  pmtu 1500"), None);
     }
 

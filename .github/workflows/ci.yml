@@ -27,5 +27,6 @@ jobs:
           # disables by default (see "ICMP privileges" in the README).
           sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 
+      - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked

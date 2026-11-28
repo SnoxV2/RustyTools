@@ -4,7 +4,9 @@ use std::process::Command;
 
 /// Human-readable timestamp for log lines: 2026-06-11 14:03:27.123
 pub fn now_str() -> String {
-    chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+    chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string()
 }
 
 /// Compact timestamp for file names: 20260611_140327123 (milliseconds, so
@@ -16,7 +18,13 @@ pub fn now_file_str() -> String {
 /// Sanitizes a target (IP/FQDN) so it can be used in a file name.
 pub fn sanitize_filename(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -52,7 +60,11 @@ pub fn ensure_log_dir(base: &str, sub: &str) -> std::io::Result<PathBuf> {
 /// The token right after `key` in a whitespace-split line of tool output.
 #[cfg(unix)]
 pub fn token_after<'a>(tokens: &[&'a str], key: &str) -> Option<&'a str> {
-    tokens.iter().position(|t| *t == key).and_then(|i| tokens.get(i + 1)).copied()
+    tokens
+        .iter()
+        .position(|t| *t == key)
+        .and_then(|i| tokens.get(i + 1))
+        .copied()
 }
 
 /// Optional probe source: a specific local IP and/or a network interface.
@@ -109,7 +121,12 @@ impl SourceConfig {
 /// subfolders untouched). Returns the number of deleted files; a missing
 /// folder counts as 0.
 pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
-    let dir = PathBuf::from(if base.trim().is_empty() { "logs" } else { base.trim() }).join(sub);
+    let dir = PathBuf::from(if base.trim().is_empty() {
+        "logs"
+    } else {
+        base.trim()
+    })
+    .join(sub);
     let entries = match std::fs::read_dir(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
@@ -145,7 +162,10 @@ fn is_our_log(sub: &str, name: &str) -> bool {
         .filter(|(s, _)| *s == sub)
         .any(|(_, prefixes)| prefixes.iter().any(|p| name.starts_with(p)));
     prefix_ok
-        && matches!(Path::new(name).extension().and_then(|e| e.to_str()), Some("csv" | "log" | "txt"))
+        && matches!(
+            Path::new(name).extension().and_then(|e| e.to_str()),
+            Some("csv" | "log" | "txt")
+        )
 }
 
 /// Deletes the log files we wrote, then each subfolder and the log folder
@@ -153,7 +173,11 @@ fn is_our_log(sub: &str, name: &str) -> bool {
 /// could be Documents), so only files matching our own names are removed and
 /// folders are only ever removed empty. A missing folder is treated as success.
 pub fn delete_log_dir(base: &str) -> Result<(), String> {
-    let dir = PathBuf::from(if base.trim().is_empty() { "logs" } else { base.trim() });
+    let dir = PathBuf::from(if base.trim().is_empty() {
+        "logs"
+    } else {
+        base.trim()
+    });
     for (sub, _) in LOG_FILES {
         clear_log_files(base, sub)?;
         // Non-recursive on purpose: fails (and is ignored) when other files remain.
@@ -274,9 +298,15 @@ mod tests {
         std::fs::write(base.join("dns").join("zones").join("dns_keep.log"), "mine").unwrap();
 
         delete_log_dir(base.to_str().unwrap()).unwrap();
-        assert!(!base.join("ping").exists(), "an emptied log subfolder must go");
+        assert!(
+            !base.join("ping").exists(),
+            "an emptied log subfolder must go"
+        );
         assert!(!base.join("dns").join("dns_20260101.log").exists());
-        assert!(base.join("thesis.docx").exists(), "a file we did not create was deleted");
+        assert!(
+            base.join("thesis.docx").exists(),
+            "a file we did not create was deleted"
+        );
         assert!(base.join("dns").join("my-zone.txt").exists());
         assert!(base.join("dns").join("zones").join("dns_keep.log").exists());
 

@@ -64,7 +64,9 @@ impl RustyToolsApp {
                     if ui.button(label).clicked() {
                         match util::ensure_log_dir(&self.config.log_dir, sub) {
                             Ok(path) => util::open_in_file_manager(&path),
-                            Err(e) => self.settings_message = Some(format!("cannot open {sub}/: {e}")),
+                            Err(e) => {
+                                self.settings_message = Some(format!("cannot open {sub}/: {e}"))
+                            }
                         }
                     }
                 }
@@ -73,8 +75,14 @@ impl RustyToolsApp {
             ui.add_space(16.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Danger zone").color(crate::theme::DANGER).strong());
-            ui.weak("Delete every log file written by RustyTools. Folders are removed only when empty.");
+            ui.label(
+                egui::RichText::new("Danger zone")
+                    .color(crate::theme::DANGER)
+                    .strong(),
+            );
+            ui.weak(
+                "Delete every log file written by RustyTools. Folders are removed only when empty.",
+            );
             ui.add_space(4.0);
             if self.delete_all_confirm {
                 ui.colored_label(

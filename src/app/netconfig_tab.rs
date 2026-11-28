@@ -32,13 +32,19 @@ impl RustyToolsApp {
                 ui.heading("Network config");
                 ui.add_space(8.0);
                 if ui
-                    .add_sized([ui.available_width(), 30.0], egui::Button::new("🔄 Refresh"))
+                    .add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::Button::new("🔄 Refresh"),
+                    )
                     .clicked()
                 {
                     self.refresh_netconfig();
                     self.net_message = None;
                 }
-                if ui.checkbox(&mut self.net_auto, "Auto-refresh (3 s)").changed() {
+                if ui
+                    .checkbox(&mut self.net_auto, "Auto-refresh (3 s)")
+                    .changed()
+                {
                     self.net_last_refresh = Instant::now();
                 }
                 ui.add_space(10.0);
@@ -67,10 +73,13 @@ impl RustyToolsApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);
-            let Some(report) = &self.net_report else { return };
-            egui::ScrollArea::vertical().id_salt("net_scroll").auto_shrink([false, false]).show(
-                ui,
-                |ui| {
+            let Some(report) = &self.net_report else {
+                return;
+            };
+            egui::ScrollArea::vertical()
+                .id_salt("net_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     ui.heading("Overview");
                     ui.add_space(4.0);
                     egui::Grid::new("net_summary")
@@ -123,8 +132,8 @@ impl RustyToolsApp {
                             itf.is_up,
                         )
                         .show_header(ui, |ui| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                             ui.painter().circle_filled(rect.center(), 4.5, dot);
                             // On Windows `name` is the adapter GUID: the readable
                             // name is the title, the GUID goes to the body.
@@ -222,8 +231,7 @@ impl RustyToolsApp {
                                         .striped(true)
                                         .spacing(egui::vec2(16.0, 5.0))
                                         .show(ui, |ui| {
-                                            for h in
-                                                ["Destination", "Gateway", "Interface", "Info"]
+                                            for h in ["Destination", "Gateway", "Interface", "Info"]
                                             {
                                                 ui.strong(h);
                                             }
@@ -252,17 +260,16 @@ impl RustyToolsApp {
                             routes_grid(ui, "routes_v6", &v6);
                         }
                         ui.add_space(4.0);
-                        egui::CollapsingHeader::new("Raw output").default_open(false).show(
-                            ui,
-                            |ui| {
+                        egui::CollapsingHeader::new("Raw output")
+                            .default_open(false)
+                            .show(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut report.routes_raw.as_str())
                                         .margin(crate::theme::TEXT_EDIT_MARGIN)
                                         .font(egui::TextStyle::Monospace)
                                         .desired_width(f32::INFINITY),
                                 );
-                            },
-                        );
+                            });
                     }
 
                     for (title, content) in &report.raw_sections {
@@ -277,8 +284,7 @@ impl RustyToolsApp {
                                 );
                             });
                     }
-                },
-            );
+                });
         });
     }
 }

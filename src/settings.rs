@@ -103,7 +103,8 @@ pub fn remove_traces(log_dir: &str) -> Result<(), String> {
 /// Stops at the first folder that is not ours, e.g. AppData/Roaming.
 fn remove_empty_app_dirs(dir: &Path) {
     let ours = |p: &Path| {
-        p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("rustytools"))
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase().contains("rustytools"))
     };
     // The config folder itself is ours even when it is just called "config".
     let mut current = Some(dir).filter(|d| ours(d) || d.parent().is_some_and(ours));

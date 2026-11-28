@@ -12,7 +12,10 @@ use crate::app::Event;
 use crate::util;
 
 pub enum PingStatus {
-    Ok { rtt: Duration, jitter: Option<Duration> },
+    Ok {
+        rtt: Duration,
+        jitter: Option<Duration>,
+    },
     Timeout,
     /// Don't Fragment was set and the packet is larger than the path MTU.
     TooBig,
@@ -30,7 +33,10 @@ pub struct EchoOptions {
 impl Default for EchoOptions {
     fn default() -> Self {
         // 32 bytes, like the Windows ping command.
-        EchoOptions { size: 32, dont_fragment: false }
+        EchoOptions {
+            size: 32,
+            dont_fragment: false,
+        }
     }
 }
 
@@ -78,7 +84,10 @@ pub fn start(
     let mut log_files = Vec::new();
 
     for target in targets {
-        let path = dir.join(format!("ping_{stamp}_{}.csv", util::sanitize_filename(&target)));
+        let path = dir.join(format!(
+            "ping_{stamp}_{}.csv",
+            util::sanitize_filename(&target)
+        ));
         let mut file = File::create(&path)
             .map_err(|e| format!("failed to create log file {}: {e}", path.display()))?;
         let _ = writeln!(file, "timestamp;target;ip;seq;status;rtt_ms;jitter_ms");
@@ -88,11 +97,23 @@ pub fn start(
         let tx = tx.clone();
         let source = source.clone();
         handles.push(std::thread::spawn(move || {
-            worker(target, interval, timeout, Backend::new(source).with_echo(echo), file, stop, tx);
+            worker(
+                target,
+                interval,
+                timeout,
+                Backend::new(source).with_echo(echo),
+                file,
+                stop,
+                tx,
+            );
         }));
     }
 
-    Ok(PingSession { stop, handles, log_files })
+    Ok(PingSession {
+        stop,
+        handles,
+        log_files,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -109,7 +130,11 @@ fn worker(
         Ok(ip) => ip,
         Err(e) => {
             let timestamp = util::now_str();
-            let _ = writeln!(file, "{timestamp};{target};;0;ERROR: {};;", e.replace(';', ","));
+            let _ = writeln!(
+                file,
+                "{timestamp};{target};;0;ERROR: {};;",
+                e.replace(';', ",")
+            );
             let _ = tx.send(Event::Ping(PingEvent {
                 target,
                 ip: None,
@@ -147,7 +172,10 @@ fn worker(
             PingStatus::Timeout => format!("{timestamp};{target};{ip};{seq};TIMEOUT;;"),
             PingStatus::TooBig => format!("{timestamp};{target};{ip};{seq};TOO_BIG;;"),
             PingStatus::Error(msg) => {
-                format!("{timestamp};{target};{ip};{seq};ERROR: {};;", msg.replace(';', ","))
+                format!(
+                    "{timestamp};{target};{ip};{seq};ERROR: {};;",
+                    msg.replace(';', ",")
+                )
             }
         };
         let _ = writeln!(file, "{log_line}");
@@ -216,7 +244,11 @@ pub(crate) struct Backend {
 #[cfg(unix)]
 impl Backend {
     pub(crate) fn new(source: crate::util::SourceConfig) -> Self {
-        Backend { source, echo: EchoOptions::default(), pinger: None }
+        Backend {
+            source,
+            echo: EchoOptions::default(),
+            pinger: None,
+        }
     }
 
     pub(crate) fn with_echo(mut self, echo: EchoOptions) -> Self {
@@ -264,7 +296,11 @@ pub(crate) struct Backend {
 #[cfg(windows)]
 impl Backend {
     pub(crate) fn new(source: crate::util::SourceConfig) -> Self {
-        Backend { source, echo: EchoOptions::default(), pinger: winping::Pinger::new().ok() }
+        Backend {
+            source,
+            echo: EchoOptions::default(),
+            pinger: winping::Pinger::new().ok(),
+        }
     }
 
     pub(crate) fn with_echo(mut self, echo: EchoOptions) -> Self {
@@ -279,7 +315,9 @@ impl Backend {
         _seq: u16,
     ) -> Result<Duration, PingErr> {
         let Some(pinger) = self.pinger.as_mut() else {
-            return Err(PingErr::Other("ICMP initialization failed (IcmpCreateFile)".into()));
+            return Err(PingErr::Other(
+                "ICMP initialization failed (IcmpCreateFile)".into(),
+            ));
         };
         pinger.set_timeout(timeout.as_millis().max(1) as u32);
         pinger.set_df(self.echo.dont_fragment);
@@ -333,8 +371,14 @@ mod tests {
     fn unreachable_is_loss_not_fatal() {
         let quick = Duration::from_millis(5);
         let timeout = Duration::from_secs(2);
-        for e in [winping::Error::HostUnreachable, winping::Error::NetUnreachable] {
-            assert!(matches!(classify_win_error(e, quick, timeout), PingErr::Timeout));
+        for e in [
+            winping::Error::HostUnreachable,
+            winping::Error::NetUnreachable,
+        ] {
+            assert!(matches!(
+                classify_win_error(e, quick, timeout),
+                PingErr::Timeout
+            ));
         }
         // Too big for the path MTU with Don't Fragment: its own result.
         let big = classify_win_error(winping::Error::NeedsFragmented, quick, timeout);

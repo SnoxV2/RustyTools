@@ -23,7 +23,10 @@ impl RustyToolsApp {
                 ui.heading("ARP");
                 ui.add_space(8.0);
                 if ui
-                    .add_sized([ui.available_width(), 30.0], egui::Button::new("🔄 Refresh"))
+                    .add_sized(
+                        [ui.available_width(), 30.0],
+                        egui::Button::new("🔄 Refresh"),
+                    )
                     .clicked()
                 {
                     let (entries, raw) = arp::gather();
@@ -33,7 +36,10 @@ impl RustyToolsApp {
                     self.arp_last_refresh = Instant::now();
                     self.arp_subnets = arp::local_subnets();
                 }
-                if ui.checkbox(&mut self.arp_auto, "Auto-refresh (3 s)").changed() {
+                if ui
+                    .checkbox(&mut self.arp_auto, "Auto-refresh (3 s)")
+                    .changed()
+                {
                     self.arp_last_refresh = Instant::now();
                 }
 
@@ -93,7 +99,9 @@ impl RustyToolsApp {
                             // Room for the clear button; egui adds the margin
                             // outside the desired width.
                             .desired_width(
-                                ui.available_width() - 40.0 - crate::theme::TEXT_EDIT_MARGIN.sum().x,
+                                ui.available_width()
+                                    - 40.0
+                                    - crate::theme::TEXT_EDIT_MARGIN.sum().x,
                             )
                             .hint_text(
                                 egui::RichText::new("e.g. 192.168.1 or a4:2b")
@@ -104,7 +112,10 @@ impl RustyToolsApp {
                         self.arp_filter.clear();
                     }
                 });
-                ui.checkbox(&mut self.arp_only_reachable, "Reachable only (hide incomplete)");
+                ui.checkbox(
+                    &mut self.arp_only_reachable,
+                    "Reachable only (hide incomplete)",
+                );
 
                 ui.add_space(10.0);
                 ui.label("Vendor source:");
@@ -117,14 +128,21 @@ impl RustyToolsApp {
                         "Local OUI database"
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.arp_vendor_online, false, "Local OUI database");
+                        ui.selectable_value(
+                            &mut self.arp_vendor_online,
+                            false,
+                            "Local OUI database",
+                        );
                         ui.selectable_value(
                             &mut self.arp_vendor_online,
                             true,
                             "Online (macvendors.com)",
                         );
                     });
-                let resolvable = self.arp_entries.iter().any(|e| arp::oui_of(&e.mac).is_some());
+                let resolvable = self
+                    .arp_entries
+                    .iter()
+                    .any(|e| arp::oui_of(&e.mac).is_some());
                 let resolve_hint = if self.arp_vendor_online {
                     "Query macvendors.com for each unique OUI (~1/s, OUI only)"
                 } else {
@@ -223,12 +241,14 @@ impl RustyToolsApp {
             // Single-row resolve is recorded here and dispatched after the
             // table (which holds an immutable borrow of self.arp_entries).
             let mut resolve_one: Option<String> = None;
-            egui::ScrollArea::vertical().id_salt("arp_scroll").auto_shrink([false, false]).show(
-                ui,
-                |ui| {
-                    egui::Grid::new("arp_table").striped(true).min_col_width(80.0).show(
-                        ui,
-                        |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("arp_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    egui::Grid::new("arp_table")
+                        .striped(true)
+                        .min_col_width(80.0)
+                        .show(ui, |ui| {
                             for header in ["IP", "MAC", "Vendor", "Interface", "State"] {
                                 ui.strong(header);
                             }
@@ -266,22 +286,19 @@ impl RustyToolsApp {
                                 ui.colored_label(state_color, &entry.state);
                                 ui.end_row();
                             }
-                        },
-                    );
+                        });
                     ui.add_space(8.0);
-                    egui::CollapsingHeader::new("Raw output").default_open(false).show(
-                        ui,
-                        |ui| {
+                    egui::CollapsingHeader::new("Raw output")
+                        .default_open(false)
+                        .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut self.arp_raw.as_str())
                                     .margin(crate::theme::TEXT_EDIT_MARGIN)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY),
                             );
-                        },
-                    );
-                },
-            );
+                        });
+                });
 
             drop(entries);
             if let Some(mac) = resolve_one {

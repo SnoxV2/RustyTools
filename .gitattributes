@@ -1,0 +1,5 @@
+# LF everywhere (also on Windows checkouts), as rustfmt and the CI expect.
+* text=auto eol=lf
+*.ttf binary
+*.otf binary
+*.png binary

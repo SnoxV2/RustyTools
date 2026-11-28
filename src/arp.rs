@@ -21,11 +21,20 @@ pub struct ArpEntry {
 }
 
 pub enum ArpEvent {
-    Vendor { oui: String, vendor: String },
+    Vendor {
+        oui: String,
+        vendor: String,
+    },
     Error(String),
     Done,
-    ScanProgress { done: usize, total: usize, alive: usize },
-    ScanDone { alive: usize },
+    ScanProgress {
+        done: usize,
+        total: usize,
+        alive: usize,
+    },
+    ScanDone {
+        alive: usize,
+    },
 }
 
 /// A local IPv4 subnet that can be ICMP-swept.
@@ -72,7 +81,11 @@ pub fn local_subnets() -> Vec<Subnet> {
 /// All usable host addresses of `addr/prefix` (network and broadcast excluded).
 fn enumerate_hosts(addr: Ipv4Addr, prefix: u8) -> Vec<Ipv4Addr> {
     let ip = u32::from(addr);
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix as u32)
+    };
     let network = ip & mask;
     let broadcast = network | !mask;
     if broadcast <= network + 1 {
@@ -128,7 +141,9 @@ pub fn scan_subnet(hosts: Vec<Ipv4Addr>, tx: Sender<Event>) {
         for h in handles {
             let _ = h.join();
         }
-        let _ = tx.send(Event::Arp(ArpEvent::ScanDone { alive: alive.load(Ordering::Relaxed) }));
+        let _ = tx.send(Event::Arp(ArpEvent::ScanDone {
+            alive: alive.load(Ordering::Relaxed),
+        }));
     });
 }
 
@@ -139,7 +154,9 @@ pub fn gather() -> (Vec<ArpEntry>, String) {
     // Multicast/broadcast pseudo-entries are noise for an inventory view.
     entries.retain(|e| {
         let multicast =
-            e.ip.parse::<IpAddr>().map(|ip| ip.is_multicast()).unwrap_or(false);
+            e.ip.parse::<IpAddr>()
+                .map(|ip| ip.is_multicast())
+                .unwrap_or(false);
         !multicast && e.ip != "255.255.255.255" && e.mac != "ff:ff:ff:ff:ff:ff"
     });
     entries.sort_by(|a, b| {
@@ -160,7 +177,9 @@ pub fn normalize_mac(mac: &str) -> Option<String> {
         .map(|g| format!("{g:0>2}"))
         .collect();
     let valid = groups.len() == 6
-        && groups.iter().all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()));
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.chars().all(|c| c.is_ascii_hexdigit()));
     valid.then(|| groups.join(":"))
 }
 
@@ -199,13 +218,16 @@ pub fn warm_oui_db() {
 pub fn lookup_vendors(macs: Vec<String>, tx: Sender<Event>) {
     std::thread::spawn(move || {
         let Some(db) = oui_db() else {
-            let _ = tx
-                .send(Event::Arp(ArpEvent::Error("failed to load the OUI database".to_string())));
+            let _ = tx.send(Event::Arp(ArpEvent::Error(
+                "failed to load the OUI database".to_string(),
+            )));
             let _ = tx.send(Event::Arp(ArpEvent::Done));
             return;
         };
         for mac in macs {
-            let Some(normalized) = normalize_mac(&mac) else { continue };
+            let Some(normalized) = normalize_mac(&mac) else {
+                continue;
+            };
             let Some(oui) = oui_of(&mac) else { continue };
             let vendor = match db.lookup_by_mac(&normalized) {
                 Ok(Some(entry)) => entry.company_name.clone(),
@@ -318,7 +340,10 @@ fn parse_win_arp(raw: &str) -> Vec<ArpEntry> {
         // Locale-independent: "Interface: 192.168.1.10 --- 0x4" always has
         // an IP as the second token.
         if tokens.len() >= 2 && line.contains("---") {
-            if let Some(ip) = tokens.iter().find(|t| t.parse::<std::net::Ipv4Addr>().is_ok()) {
+            if let Some(ip) = tokens
+                .iter()
+                .find(|t| t.parse::<std::net::Ipv4Addr>().is_ok())
+            {
                 iface = ip.to_string();
             }
             continue;
@@ -383,7 +408,12 @@ fn parse_bsd_arp(raw: &str) -> Vec<ArpEntry> {
         let mac = normalize_mac(raw_mac);
         entries.push(ArpEntry {
             ip,
-            state: if mac.is_some() { "reachable" } else { "incomplete" }.to_string(),
+            state: if mac.is_some() {
+                "reachable"
+            } else {
+                "incomplete"
+            }
+            .to_string(),
             mac: mac.unwrap_or_else(|| "(incomplete)".to_string()),
             iface: util::token_after(&tokens, "on").unwrap_or("?").to_string(),
         });
@@ -398,8 +428,14 @@ mod tests {
     #[test]
     fn mac_normalization() {
         // macOS arp drops leading zeros; Windows uses dashes.
-        assert_eq!(normalize_mac("a4:2b:b0:1:2:3").as_deref(), Some("a4:2b:b0:01:02:03"));
-        assert_eq!(normalize_mac("A4-2B-B0-11-22-33").as_deref(), Some("a4:2b:b0:11:22:33"));
+        assert_eq!(
+            normalize_mac("a4:2b:b0:1:2:3").as_deref(),
+            Some("a4:2b:b0:01:02:03")
+        );
+        assert_eq!(
+            normalize_mac("A4-2B-B0-11-22-33").as_deref(),
+            Some("a4:2b:b0:11:22:33")
+        );
         assert_eq!(normalize_mac("(incomplete)"), None);
         assert_eq!(oui_of("A4-2B-B0-11-22-33").as_deref(), Some("a4:2b:b0"));
     }
@@ -454,6 +490,10 @@ mod tests {
             .lookup_by_mac("00:00:0c:12:34:56")
             .expect("lookup must not fail")
             .expect("Cisco OUI must be present");
-        assert!(entry.company_name.to_lowercase().contains("cisco"), "{}", entry.company_name);
+        assert!(
+            entry.company_name.to_lowercase().contains("cisco"),
+            "{}",
+            entry.company_name
+        );
     }
 }
