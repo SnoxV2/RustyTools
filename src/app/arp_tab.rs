@@ -1,11 +1,12 @@
 //! ARP page: neighbor table, subnet sweep and MAC vendor identification.
 
 use std::collections::HashMap;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use super::{raw_output, Shared};
+use super::{raw_output, Event, Shared};
 use crate::arp::{self, ArpEntry, ArpEvent};
 use crate::theme;
 
@@ -27,6 +28,8 @@ pub(super) struct ArpTab {
     scanning: bool,
     /// (done, total, alive) of the running scan.
     scan: Option<(usize, usize, usize)>,
+    /// The ARP table is being read in the background.
+    loading: bool,
 }
 
 impl Default for ArpTab {
@@ -47,21 +50,28 @@ impl Default for ArpTab {
             subnet_sel: 0,
             scanning: false,
             scan: None,
+            loading: false,
         }
     }
 }
 
 impl ArpTab {
     pub(super) fn is_busy(&self) -> bool {
-        self.vendor_running || self.scanning
+        self.vendor_running || self.scanning || self.loading
     }
 
     pub(super) fn wants_periodic_refresh(&self) -> bool {
         self.auto
     }
 
-    pub(super) fn on_event(&mut self, ev: ArpEvent) {
+    pub(super) fn on_event(&mut self, ev: ArpEvent, tx: &Sender<Event>) {
         match ev {
+            ArpEvent::Table { entries, raw } => {
+                self.entries = entries;
+                self.raw = raw;
+                self.loading = false;
+                self.last_refresh = Instant::now();
+            }
             ArpEvent::Vendor { oui, vendor } => {
                 self.vendors.insert(oui, vendor);
             }
@@ -73,22 +83,23 @@ impl ArpTab {
             ArpEvent::ScanDone { alive } => {
                 self.scanning = false;
                 self.scan = None;
-                self.refresh();
+                self.refresh(tx);
                 self.message = Some(format!(
-                    "Scan complete: {alive} host(s) responded. ARP table refreshed."
+                    "Scan complete: {alive} host(s) responded. Refreshing the ARP table."
                 ));
             }
         }
     }
 
-    fn refresh(&mut self) {
-        let (entries, raw) = arp::gather();
-        self.entries = entries;
-        self.raw = raw;
-        self.last_refresh = Instant::now();
+    /// Re-reads the ARP table off the UI thread (see `ArpEvent::Table`).
+    fn refresh(&mut self, tx: &Sender<Event>) {
+        if !self.loading {
+            self.loading = true;
+            arp::gather_in_background(tx.clone());
+        }
     }
 
-    fn resolve_vendors(&mut self, macs: Vec<String>, tx: &std::sync::mpsc::Sender<super::Event>) {
+    fn resolve_vendors(&mut self, macs: Vec<String>, tx: &Sender<Event>) {
         self.vendor_running = true;
         if self.vendor_online {
             arp::lookup_vendors_online(macs, tx.clone());
@@ -99,7 +110,7 @@ impl ArpTab {
 
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
         if self.auto && self.last_refresh.elapsed() >= Duration::from_secs(3) {
-            self.refresh();
+            self.refresh(&shared.tx);
         }
         if !self.subnets_loaded {
             self.subnets = arp::local_subnets();
@@ -127,13 +138,18 @@ impl ArpTab {
             )
             .clicked()
         {
-            self.refresh();
+            self.refresh(&shared.tx);
             self.message = None;
             self.subnets = arp::local_subnets();
         }
-        if ui.checkbox(&mut self.auto, "Auto-refresh (3 s)").changed() {
-            self.last_refresh = Instant::now();
-        }
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut self.auto, "Auto-refresh (3 s)").changed() {
+                self.last_refresh = Instant::now();
+            }
+            if self.loading {
+                ui.spinner();
+            }
+        });
 
         ui.add_space(10.0);
         self.scan_ui(ui, shared);

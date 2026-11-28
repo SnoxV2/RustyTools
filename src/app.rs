@@ -422,7 +422,7 @@ impl RustyToolsApp {
                 Event::Ping(ev) => self.ping.on_event(ev),
                 Event::Trace(ev) => self.trace.on_event(ev),
                 Event::Dns(ev) => self.dns.on_event(ev),
-                Event::Arp(ev) => self.arp.on_event(ev),
+                Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),
                 Event::NetConfig(report) => self.net.on_report(report),
             }

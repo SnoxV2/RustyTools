@@ -35,6 +35,11 @@ pub enum ArpEvent {
     ScanDone {
         alive: usize,
     },
+    /// A freshly read ARP table (see `gather_in_background`).
+    Table {
+        entries: Vec<ArpEntry>,
+        raw: String,
+    },
 }
 
 /// A local IPv4 subnet that can be ICMP-swept.
@@ -147,9 +152,19 @@ pub fn scan_subnet(hosts: Vec<Ipv4Addr>, tx: Sender<Event>) {
     });
 }
 
+/// Reads the ARP table in a background thread and sends it as
+/// `ArpEvent::Table`: the system tool can take hundreds of milliseconds,
+/// which would freeze the window (every 3 s with auto-refresh).
+pub fn gather_in_background(tx: Sender<Event>) {
+    std::thread::spawn(move || {
+        let (entries, raw) = gather();
+        let _ = tx.send(Event::Arp(ArpEvent::Table { entries, raw }));
+    });
+}
+
 /// Reads the ARP/neighbor table. Returns the parsed entries plus the raw
 /// command output for verification.
-pub fn gather() -> (Vec<ArpEntry>, String) {
+fn gather() -> (Vec<ArpEntry>, String) {
     let (mut entries, raw) = gather_os();
     // Multicast/broadcast pseudo-entries are noise for an inventory view.
     entries.retain(|e| {
