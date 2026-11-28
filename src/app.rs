@@ -1,20 +1,19 @@
-use std::collections::{HashMap, VecDeque};
+//! Application shell: navigation, event routing and the state every page
+//! shares. Each page lives in its own module and owns its own state.
+
+use std::collections::VecDeque;
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui;
-use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
 
-use crate::arp::{self, ArpEntry, ArpEvent};
-use crate::dns::{self, DnsAnswer, DnsEvent};
-use crate::netconfig::{self, NetReport};
-use crate::packet::{self, PacketParams, PacketSession, Proto};
-use crate::ping::{self, PingSession, PingStatus};
-use crate::settings::{self, AppConfig};
-use crate::traceroute::{self, HopInfo, ProbeStatus, TraceParams, TraceSession};
-use crate::util;
+use crate::arp::ArpEvent;
+use crate::dns::DnsEvent;
+use crate::netconfig::NetReport;
+use crate::settings::AppConfig;
+use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
 mod dns_tab;
@@ -23,6 +22,14 @@ mod packet_tab;
 mod ping_tab;
 mod settings_tab;
 mod trace_tab;
+
+use arp_tab::ArpTab;
+use dns_tab::DnsTab;
+use netconfig_tab::NetTab;
+use packet_tab::PacketTab;
+use ping_tab::PingTab;
+use settings_tab::SettingsTab;
+use trace_tab::TraceTab;
 
 pub enum Event {
     Ping(ping::PingEvent),
@@ -46,39 +53,139 @@ enum Tab {
     Settings,
 }
 
-const PALETTE: [egui::Color32; 10] = [
-    egui::Color32::from_rgb(0x4f, 0xc3, 0xf7),
-    egui::Color32::from_rgb(0xff, 0xb7, 0x4d),
-    egui::Color32::from_rgb(0x81, 0xc7, 0x84),
-    egui::Color32::from_rgb(0xe5, 0x73, 0x73),
-    egui::Color32::from_rgb(0xba, 0x68, 0xc8),
-    egui::Color32::from_rgb(0xff, 0xd5, 0x4f),
-    egui::Color32::from_rgb(0x4d, 0xb6, 0xac),
-    egui::Color32::from_rgb(0xa1, 0x88, 0x7f),
-    egui::Color32::from_rgb(0x90, 0xa4, 0xae),
-    egui::Color32::from_rgb(0xf0, 0x62, 0x92),
-];
+// ---------------------------------------------------------------------------
+// State shared by every page
+// ---------------------------------------------------------------------------
 
-#[derive(PartialEq, Clone, Copy)]
+/// What every page needs: the settings, the event channel, the detected
+/// network interfaces and the log-deletion confirmation.
+struct Shared {
+    tx: Sender<Event>,
+    config: AppConfig,
+    config_dirty: bool,
+    save_error: Option<String>,
+    ifaces: Vec<IfaceChoice>,
+    /// Log subfolder whose deletion awaits confirmation (one at a time).
+    delete_confirm: Option<&'static str>,
+    logs_message: Option<String>,
+}
+
+impl Shared {
+    /// Marks the settings as changed; they are written by `save_config`.
+    fn config_changed(&mut self) {
+        self.config_dirty = true;
+    }
+
+    fn save_config(&mut self) {
+        if self.config_dirty {
+            self.save_error = self.config.save().err();
+            self.config_dirty = false;
+        }
+    }
+
+    /// Drops a pending save (the settings file was just deleted on purpose).
+    fn discard_pending_save(&mut self) {
+        self.config_dirty = false;
+    }
+
+    /// Log action buttons added inline to the current row: open the page's
+    /// log subfolder, and delete its logs (two-step confirmation, disabled
+    /// while a session is writing). The status message is shown by
+    /// `logs_message_ui`.
+    fn log_action_buttons(&mut self, ui: &mut egui::Ui, sub: &'static str, enabled: bool) {
+        if ui
+            .button("📂 Open folder")
+            .on_hover_text(format!("Open {sub}/ in the file manager"))
+            .clicked()
+        {
+            match util::ensure_log_dir(&self.config.log_dir, sub) {
+                Ok(path) => util::open_in_file_manager(&path),
+                Err(e) => self.logs_message = Some(format!("cannot open {sub}/: {e}")),
+            }
+        }
+        if self.delete_confirm == Some(sub) {
+            ui.colored_label(theme::DANGER, format!("Delete all files in {sub}/?"));
+            if ui.button("Yes, delete").clicked() {
+                self.logs_message = Some(match util::clear_log_files(&self.config.log_dir, sub) {
+                    Ok(n) => format!("{n} log file(s) deleted."),
+                    Err(e) => e,
+                });
+                self.delete_confirm = None;
+            }
+            if ui.button("Cancel").clicked() {
+                self.delete_confirm = None;
+            }
+        } else if ui
+            .add_enabled(enabled, egui::Button::new("🗑 Delete log files"))
+            .on_disabled_hover_text("Stop the running session first")
+            .clicked()
+        {
+            self.delete_confirm = Some(sub);
+            self.logs_message = None;
+        }
+    }
+
+    fn logs_message_ui(&self, ui: &mut egui::Ui) {
+        if self.delete_confirm.is_none() {
+            if let Some(msg) = &self.logs_message {
+                ui.weak(msg.clone());
+            }
+        }
+    }
+
+    /// Stacked log actions (own row + message) for the vertical side panels.
+    fn delete_logs_ui(&mut self, ui: &mut egui::Ui, sub: &'static str, enabled: bool) {
+        ui.horizontal(|ui| self.log_action_buttons(ui, sub, enabled));
+        self.logs_message_ui(ui);
+    }
+
+    /// "Advanced" section of the feature pages: probe source selection.
+    fn advanced_source_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        src: &mut SourceUi,
+        enabled: bool,
+        default_open: bool,
+        note: Option<&str>,
+    ) {
+        egui::CollapsingHeader::new("Advanced")
+            .id_salt(format!("{id}_adv"))
+            .default_open(default_open)
+            .show(ui, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    src.ui(ui, id, &self.ifaces);
+                    if let Some(note) = note {
+                        ui.weak(note);
+                    }
+                    if ui.small_button("🔄 Refresh interface list").clicked() {
+                        self.ifaces = gather_ifaces();
+                    }
+                });
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probe source selection (Advanced section)
+// ---------------------------------------------------------------------------
+
+/// The chosen source. An interface is remembered by name, not by its
+/// position in the list, so refreshing the list can never silently switch
+/// to another interface.
+#[derive(PartialEq, Clone, Default)]
 enum SourceSel {
+    #[default]
     Default,
-    Iface(usize),
+    Iface(String),
     CustomIp,
 }
 
-/// "Advanced > Source" selector state (one per feature tab).
+/// "Advanced > Source" selector state (one per feature page).
+#[derive(Default)]
 struct SourceUi {
     sel: SourceSel,
     custom_ip: String,
-}
-
-impl Default for SourceUi {
-    fn default() -> Self {
-        SourceUi {
-            sel: SourceSel::Default,
-            custom_ip: String::new(),
-        }
-    }
 }
 
 struct IfaceChoice {
@@ -112,67 +219,79 @@ fn gather_ifaces() -> Vec<IfaceChoice> {
     out
 }
 
-/// Draws the source selector; default keeps the OS routing behavior.
-fn source_selector(ui: &mut egui::Ui, id: &str, src: &mut SourceUi, ifaces: &[IfaceChoice]) {
-    ui.horizontal(|ui| {
-        ui.label("Source:");
-        let selected = match src.sel {
-            SourceSel::Default => "Default (system routing)".to_string(),
-            SourceSel::Iface(i) => ifaces
-                .get(i)
-                .map(|c| c.label.clone())
-                .unwrap_or_else(|| "?".to_string()),
-            SourceSel::CustomIp => "Custom IP…".to_string(),
-        };
-        egui::ComboBox::from_id_salt(id.to_string())
-            .selected_text(selected)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut src.sel, SourceSel::Default, "Default (system routing)");
-                for (i, choice) in ifaces.iter().enumerate() {
-                    ui.selectable_value(&mut src.sel, SourceSel::Iface(i), &choice.label);
-                }
-                ui.selectable_value(&mut src.sel, SourceSel::CustomIp, "Custom IP…");
-            });
-    });
-    if src.sel == SourceSel::CustomIp {
+impl SourceUi {
+    /// Draws the source selector; default keeps the OS routing behavior.
+    fn ui(&mut self, ui: &mut egui::Ui, id: &str, ifaces: &[IfaceChoice]) {
+        const DEFAULT: &str = "Default (system routing)";
+        const CUSTOM: &str = "Custom IP…";
         ui.horizontal(|ui| {
-            ui.label("Source IP:");
-            ui.add(
-                egui::TextEdit::singleline(&mut src.custom_ip)
-                    .margin(crate::theme::TEXT_EDIT_MARGIN)
-                    .desired_width(160.0)
-                    .hint_text(egui::RichText::new("192.168.1.10").color(crate::theme::HINT)),
-            );
+            ui.label("Source:");
+            let selected = match &self.sel {
+                SourceSel::Default => DEFAULT.to_string(),
+                SourceSel::Iface(name) => ifaces
+                    .iter()
+                    .find(|c| &c.source.name == name)
+                    .map(|c| c.label.clone())
+                    .unwrap_or_else(|| format!("{name} (unavailable)")),
+                SourceSel::CustomIp => CUSTOM.to_string(),
+            };
+            egui::ComboBox::from_id_salt(id.to_string())
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.sel, SourceSel::Default, DEFAULT);
+                    for choice in ifaces {
+                        let value = SourceSel::Iface(choice.source.name.clone());
+                        ui.selectable_value(&mut self.sel, value, &choice.label);
+                    }
+                    ui.selectable_value(&mut self.sel, SourceSel::CustomIp, CUSTOM);
+                });
         });
+        if self.sel == SourceSel::CustomIp {
+            ui.horizontal(|ui| {
+                ui.label("Source IP:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_ip)
+                        .margin(theme::TEXT_EDIT_MARGIN)
+                        .desired_width(160.0)
+                        .hint_text(egui::RichText::new("192.168.1.10").color(theme::HINT)),
+                );
+            });
+        }
     }
-}
 
-/// Converts the selector state into the engine-side source config.
-fn source_config(src: &SourceUi, ifaces: &[IfaceChoice]) -> Result<util::SourceConfig, String> {
-    match src.sel {
-        SourceSel::Default => Ok(util::SourceConfig::default()),
-        SourceSel::Iface(i) => Ok(util::SourceConfig {
-            ip: None,
-            iface: Some(
-                ifaces
-                    .get(i)
-                    .ok_or("the interface list changed — reselect the source interface")?
-                    .source
-                    .clone(),
-            ),
-        }),
-        SourceSel::CustomIp => {
-            let text = src.custom_ip.trim();
-            let ip = text
-                .parse::<IpAddr>()
-                .map_err(|_| format!("invalid source IP: {text:?}"))?;
-            Ok(util::SourceConfig {
-                ip: Some(ip),
-                iface: None,
-            })
+    /// Converts the selector state into the engine-side source config.
+    fn config(&self, ifaces: &[IfaceChoice]) -> Result<util::SourceConfig, String> {
+        match &self.sel {
+            SourceSel::Default => Ok(util::SourceConfig::default()),
+            SourceSel::Iface(name) => {
+                let choice = ifaces
+                    .iter()
+                    .find(|c| &c.source.name == name)
+                    .ok_or_else(|| {
+                        format!("interface {name} is no longer available — reselect the source")
+                    })?;
+                Ok(util::SourceConfig {
+                    ip: None,
+                    iface: Some(choice.source.clone()),
+                })
+            }
+            SourceSel::CustomIp => {
+                let text = self.custom_ip.trim();
+                let ip = text
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("invalid source IP: {text:?}"))?;
+                Ok(util::SourceConfig {
+                    ip: Some(ip),
+                    iface: None,
+                })
+            }
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Probe statistics (ping targets and traceroute hops)
+// ---------------------------------------------------------------------------
 
 #[derive(Default, Clone)]
 struct Stats {
@@ -214,7 +333,14 @@ impl Stats {
         self.last_status = "TOO BIG".to_string();
     }
 
+    /// A probe was sent and failed (counts as sent, not received).
     fn record_error(&mut self, msg: &str) {
+        self.sent += 1;
+        self.last_status = format!("ERROR: {msg}");
+    }
+
+    /// Nothing could be sent (e.g. the name did not resolve).
+    fn record_setup_error(&mut self, msg: &str) {
         self.last_status = format!("ERROR: {msg}");
     }
 
@@ -235,327 +361,97 @@ impl Stats {
     }
 }
 
-struct PingTargetState {
-    target: String,
-    ip: Option<IpAddr>,
-    stats: Stats,
-    /// (seconds since session start, rtt in ms; None = packet loss)
-    samples: VecDeque<(f64, Option<f64>)>,
-}
-
-struct HopRow {
-    info: HopInfo,
-    stats: Stats,
-    prev_rtt: Option<Duration>,
-}
-
-struct TraceTargetState {
-    target: String,
-    status: String,
-    hops: Vec<HopRow>,
-}
+// ---------------------------------------------------------------------------
+// The application
+// ---------------------------------------------------------------------------
 
 pub struct RustyToolsApp {
     tab: Tab,
-    tx: Sender<Event>,
     rx: Receiver<Event>,
-    config: AppConfig,
-    config_dirty: bool,
-    settings_message: Option<String>,
-
-    // Ping
-    ping_targets_text: String,
-    ping_session: Option<PingSession>,
-    ping_started: Option<Instant>,
-    ping_targets_state: Vec<PingTargetState>,
-    ping_log: VecDeque<String>,
-    ping_error: Option<String>,
-
-    // Traceroute
-    trace_targets_text: String,
-    trace_session: Option<TraceSession>,
-    trace_targets_state: Vec<TraceTargetState>,
-    trace_error: Option<String>,
-
-    // DNS
-    dns_targets_text: String,
-    dns_results: Vec<DnsAnswer>,
-    dns_running: bool,
-    dns_error: Option<String>,
-    dns_log_file: Option<PathBuf>,
-
-    // ARP
-    arp_entries: Vec<ArpEntry>,
-    arp_raw: String,
-    arp_vendors: HashMap<String, String>,
-    arp_vendor_running: bool,
-    arp_vendor_online: bool,
-    arp_filter: String,
-    arp_only_reachable: bool,
-    arp_message: Option<String>,
-    arp_auto: bool,
-    arp_last_refresh: Instant,
-    arp_subnets: Vec<arp::Subnet>,
-    arp_subnets_loaded: bool,
-    arp_subnet_sel: usize,
-    arp_scanning: bool,
-    arp_scan: Option<(usize, usize, usize)>,
-
-    // Packet sender
-    packet_target: String,
-    packet_port: u16,
-    packet_proto: Proto,
-    packet_payload: String,
-    packet_count: u32,
-    packet_interval_s: f32,
-    packet_session: Option<PacketSession>,
-    packet_log: VecDeque<String>,
-    packet_error: Option<String>,
-
-    // Network configuration
-    net_report: Option<NetReport>,
-    net_message: Option<String>,
-    net_auto: bool,
-    net_last_refresh: Instant,
-    net_loading: bool,
-
-    // Log deletion (two-step confirmation), shared by all tabs
-    delete_confirm: Option<&'static str>,
-    logs_message: Option<String>,
-
-    // Advanced source selection (per feature) + detected interfaces
-    ifaces: Vec<IfaceChoice>,
-    ping_source: SourceUi,
-    trace_source: SourceUi,
-    dns_source: SourceUi,
-    packet_source: SourceUi,
-
-    // Logo texture, built once from the rendered RGBA buffer.
-    logo_tex: Option<egui::TextureHandle>,
-    // Settings "delete everything" two-step confirmation.
-    delete_all_confirm: bool,
-    // Settings "quit and remove all traces" two-step confirmation.
-    wipe_confirm: bool,
+    shared: Shared,
+    ping: PingTab,
+    trace: TraceTab,
+    dns: DnsTab,
+    arp: ArpTab,
+    packet: PacketTab,
+    net: NetTab,
+    settings: SettingsTab,
+    /// Logo texture, built once from the rendered RGBA buffer.
+    logo_tex: egui::TextureHandle,
 }
 
 impl RustyToolsApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        crate::theme::apply(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
         crate::arp::warm_oui_db();
         let logo_size = 64;
         let logo_image = egui::ColorImage::from_rgba_unmultiplied(
             [logo_size, logo_size],
             &crate::logo::render_rgba(logo_size as u32),
         );
-        let logo_tex = Some(cc.egui_ctx.load_texture(
-            "logo",
-            logo_image,
-            egui::TextureOptions::LINEAR,
-        ));
+        let logo_tex = cc
+            .egui_ctx
+            .load_texture("logo", logo_image, egui::TextureOptions::LINEAR);
         let (tx, rx) = channel();
         Self {
             tab: Tab::Ping,
-            tx,
             rx,
-            config: AppConfig::load(),
-            config_dirty: false,
-            settings_message: None,
-            ping_targets_text: String::new(),
-            ping_session: None,
-            ping_started: None,
-            ping_targets_state: Vec::new(),
-            ping_log: VecDeque::new(),
-            ping_error: None,
-            trace_targets_text: String::new(),
-            trace_session: None,
-            trace_targets_state: Vec::new(),
-            trace_error: None,
-            dns_targets_text: String::new(),
-            dns_results: Vec::new(),
-            dns_running: false,
-            dns_error: None,
-            dns_log_file: None,
-            arp_entries: Vec::new(),
-            arp_raw: String::new(),
-            arp_vendors: HashMap::new(),
-            arp_vendor_running: false,
-            arp_vendor_online: false,
-            arp_filter: String::new(),
-            arp_only_reachable: false,
-            arp_message: None,
-            arp_auto: false,
-            arp_last_refresh: Instant::now(),
-            arp_subnets: Vec::new(),
-            arp_subnets_loaded: false,
-            arp_subnet_sel: 0,
-            arp_scanning: false,
-            arp_scan: None,
-            packet_target: String::new(),
-            packet_port: 80,
-            packet_proto: Proto::Udp,
-            packet_payload: String::new(),
-            packet_count: 1,
-            packet_interval_s: 1.0,
-            packet_session: None,
-            packet_log: VecDeque::new(),
-            packet_error: None,
-            net_report: None,
-            net_message: None,
-            net_auto: false,
-            net_last_refresh: Instant::now(),
-            net_loading: false,
-            delete_confirm: None,
-            logs_message: None,
-            ifaces: gather_ifaces(),
-            ping_source: SourceUi::default(),
-            trace_source: SourceUi::default(),
-            dns_source: SourceUi::default(),
-            packet_source: SourceUi::default(),
+            shared: Shared {
+                tx,
+                config: AppConfig::load(),
+                config_dirty: false,
+                save_error: None,
+                ifaces: gather_ifaces(),
+                delete_confirm: None,
+                logs_message: None,
+            },
+            ping: PingTab::default(),
+            trace: TraceTab::default(),
+            dns: DnsTab::default(),
+            arp: ArpTab::default(),
+            packet: PacketTab::default(),
+            net: NetTab::default(),
+            settings: SettingsTab::default(),
             logo_tex,
-            delete_all_confirm: false,
-            wipe_confirm: false,
         }
-    }
-
-    /// "Advanced" section shared by the feature tabs (source selection).
-    fn advanced_source_ui(&mut self, ui: &mut egui::Ui, id: &str, which: Tab, enabled: bool) {
-        egui::CollapsingHeader::new("Advanced")
-            .id_salt(format!("{id}_adv"))
-            // Choosing the source is the point of the packet page.
-            .default_open(which == Tab::Packet)
-            .show(ui, |ui| {
-                ui.add_enabled_ui(enabled, |ui| {
-                    let src = match which {
-                        Tab::Ping => &mut self.ping_source,
-                        Tab::Traceroute => &mut self.trace_source,
-                        Tab::Packet => &mut self.packet_source,
-                        _ => &mut self.dns_source,
-                    };
-                    source_selector(ui, id, src, &self.ifaces);
-                    if which == Tab::Dns {
-                        ui.weak("Applies to custom DNS servers only.");
-                    }
-                    if ui.small_button("🔄 Refresh interface list").clicked() {
-                        self.ifaces = gather_ifaces();
-                        for src in [
-                            &mut self.ping_source,
-                            &mut self.trace_source,
-                            &mut self.dns_source,
-                            &mut self.packet_source,
-                        ] {
-                            if matches!(src.sel, SourceSel::Iface(i) if i >= self.ifaces.len()) {
-                                src.sel = SourceSel::Default;
-                            }
-                        }
-                    }
-                });
-            });
     }
 
     fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Ping(ev) => self.on_ping_event(ev),
-                Event::Trace(ev) => self.on_trace_event(ev),
-                Event::Dns(DnsEvent::Answer(answer)) => self.dns_results.push(answer),
-                Event::Dns(DnsEvent::Done) => self.dns_running = false,
-                Event::Packet(line) => push_capped(&mut self.packet_log, line, 2000),
-                Event::NetConfig(report) => {
-                    self.net_report = Some(report);
-                    self.net_loading = false;
-                    self.net_last_refresh = Instant::now();
-                }
-                Event::Arp(ArpEvent::Vendor { oui, vendor }) => {
-                    self.arp_vendors.insert(oui, vendor);
-                }
-                Event::Arp(ArpEvent::Error(msg)) => self.arp_message = Some(msg),
-                Event::Arp(ArpEvent::Done) => self.arp_vendor_running = false,
-                Event::Arp(ArpEvent::ScanProgress { done, total, alive }) => {
-                    self.arp_scan = Some((done, total, alive));
-                }
-                Event::Arp(ArpEvent::ScanDone { alive }) => {
-                    self.arp_scanning = false;
-                    self.arp_scan = None;
-                    let (entries, raw) = arp::gather();
-                    self.arp_entries = entries;
-                    self.arp_raw = raw;
-                    self.arp_last_refresh = Instant::now();
-                    self.arp_message = Some(format!(
-                        "Scan complete: {alive} host(s) responded. ARP table refreshed."
-                    ));
-                }
+                Event::Ping(ev) => self.ping.on_event(ev),
+                Event::Trace(ev) => self.trace.on_event(ev),
+                Event::Dns(ev) => self.dns.on_event(ev),
+                Event::Arp(ev) => self.arp.on_event(ev),
+                Event::Packet(line) => self.packet.on_line(line),
+                Event::NetConfig(report) => self.net.on_report(report),
             }
         }
     }
 
-    /// Log action buttons added inline to the current row (no wrapping
-    /// layout): open the tab's log subfolder, and delete its logs (two-step
-    /// confirmation, disabled while a session is writing). The status message
-    /// is shown by `logs_message_ui`.
-    fn log_action_buttons(&mut self, ui: &mut egui::Ui, sub: &'static str, enabled: bool) {
-        if ui
-            .button("📂 Open folder")
-            .on_hover_text(format!("Open {sub}/ in the file manager"))
-            .clicked()
-        {
-            match util::ensure_log_dir(&self.config.log_dir, sub) {
-                Ok(path) => util::open_in_file_manager(&path),
-                Err(e) => self.logs_message = Some(format!("cannot open {sub}/: {e}")),
-            }
-        }
-        if self.delete_confirm == Some(sub) {
-            ui.colored_label(crate::theme::DANGER, format!("Delete all files in {sub}/?"));
-            if ui.button("Yes, delete").clicked() {
-                self.logs_message = Some(match util::clear_log_files(&self.config.log_dir, sub) {
-                    Ok(n) => format!("{n} log file(s) deleted."),
-                    Err(e) => e,
-                });
-                self.delete_confirm = None;
-            }
-            if ui.button("Cancel").clicked() {
-                self.delete_confirm = None;
-            }
-        } else if ui
-            .add_enabled(enabled, egui::Button::new("🗑 Delete log files"))
-            .on_disabled_hover_text("Stop the running session first")
-            .clicked()
-        {
-            self.delete_confirm = Some(sub);
-            self.logs_message = None;
-        }
+    /// Whether any page has background work in progress.
+    fn busy(&self) -> bool {
+        self.ping.is_running()
+            || self.trace.is_running()
+            || self.dns.is_busy()
+            || self.arp.is_busy()
+            || self.packet.is_running()
+            || self.net.is_busy()
     }
 
-    fn logs_message_ui(&self, ui: &mut egui::Ui) {
-        if self.delete_confirm.is_none() {
-            if let Some(msg) = &self.logs_message {
-                ui.weak(msg.clone());
-            }
-        }
-    }
-
-    /// Stacked log actions (own row + message) for the vertical side panels.
-    fn delete_logs_ui(&mut self, ui: &mut egui::Ui, sub: &'static str, enabled: bool) {
-        ui.horizontal(|ui| self.log_action_buttons(ui, sub, enabled));
-        self.logs_message_ui(ui);
-    }
-}
-
-impl RustyToolsApp {
     /// Logo + one nav row per page.
     fn nav_contents(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if let Some(tex) = &self.logo_tex {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    tex.id(),
-                    egui::vec2(30.0, 30.0),
-                )));
-            }
+            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                self.logo_tex.id(),
+                egui::vec2(30.0, 30.0),
+            )));
             ui.label(
                 egui::RichText::new("RustyTools")
-                    .family(egui::FontFamily::Name(crate::theme::ZILLA_BOLD.into()))
+                    .family(egui::FontFamily::Name(theme::ZILLA_BOLD.into()))
                     .size(19.0)
-                    .color(crate::theme::TEXT),
+                    .color(theme::TEXT),
             );
         });
         ui.add_space(10.0);
@@ -589,7 +485,7 @@ impl RustyToolsApp {
             .resizable(false)
             .frame(
                 egui::Frame::default()
-                    .fill(crate::theme::BG_SURFACE)
+                    .fill(theme::BG_SURFACE)
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ctx, |ui| self.nav_contents(ui));
@@ -607,43 +503,37 @@ impl eframe::App for RustyToolsApp {
     /// Clear to the window background so any uncovered sliver between panels
     /// blends in instead of showing as a black bar.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        crate::theme::BG_WINDOW.to_normalized_gamma_f32()
+        theme::BG_WINDOW.to_normalized_gamma_f32()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
-
         self.nav_rail(ctx);
 
+        let busy = self.busy();
+        let shared = &mut self.shared;
         match self.tab {
-            Tab::Ping => self.ui_ping(ctx),
-            Tab::Traceroute => self.ui_trace(ctx),
-            Tab::Dns => self.ui_dns(ctx),
-            Tab::Arp => self.ui_arp(ctx),
-            Tab::Packet => self.ui_packet(ctx),
-            Tab::NetConfig => self.ui_netconfig(ctx),
-            Tab::Settings => self.ui_settings(ctx),
+            Tab::Ping => self.ping.ui(ctx, shared),
+            Tab::Traceroute => self.trace.ui(ctx, shared),
+            Tab::Dns => self.dns.ui(ctx, shared),
+            Tab::Arp => self.arp.ui(ctx, shared),
+            Tab::Packet => self.packet.ui(ctx, shared),
+            Tab::NetConfig => self.net.ui(ctx, shared),
+            Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
+        self.shared.save_config();
 
-        if self.config_dirty {
-            self.settings_message = self.config.save().err();
-            self.config_dirty = false;
-        }
-
-        if self.ping_session.as_ref().is_some_and(|s| s.is_running())
-            || self.trace_session.as_ref().is_some_and(|s| s.is_running())
-            || self.dns_running
-            || self.arp_vendor_running
-            || self.arp_scanning
-            || self.packet_session.as_ref().is_some_and(|s| s.is_running())
-            || self.net_loading
-        {
+        if busy {
             ctx.request_repaint_after(Duration::from_millis(200));
-        } else if self.arp_auto || self.net_auto {
+        } else if self.arp.wants_periodic_refresh() || self.net.wants_periodic_refresh() {
             ctx.request_repaint_after(Duration::from_millis(750));
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Widgets and formatting helpers shared by the pages
+// ---------------------------------------------------------------------------
 
 fn parse_targets(text: &str) -> Vec<String> {
     let mut targets = Vec::new();
@@ -676,28 +566,83 @@ fn multiline_input(
     ui.add_enabled(
         enabled,
         egui::TextEdit::multiline(text)
-            .margin(crate::theme::TEXT_EDIT_MARGIN)
+            .margin(theme::TEXT_EDIT_MARGIN)
             .desired_rows(rows)
             .desired_width(f32::INFINITY)
-            .hint_text(egui::RichText::new(hint).color(crate::theme::HINT)),
+            .hint_text(egui::RichText::new(hint).color(theme::HINT)),
     )
+}
+
+/// A duration field in seconds (0.1 s steps, at least 0.1 s). Returns
+/// whether the value changed.
+fn seconds_field(ui: &mut egui::Ui, enabled: bool, value: &mut f32, max: f32) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::DragValue::new(value)
+            .range(0.1..=max)
+            .speed(0.1)
+            .fixed_decimals(1),
+    )
+    .changed()
+}
+
+/// The page's main button: `start_label` when idle, Stop while running.
+/// Returns whether it was clicked.
+fn run_button(ui: &mut egui::Ui, running: bool, start_label: &str) -> bool {
+    let label = if running { "⏹ Stop" } else { start_label };
+    ui.add_sized([ui.available_width(), 32.0], egui::Button::new(label))
+        .clicked()
+}
+
+fn error_label(ui: &mut egui::Ui, error: Option<&str>) {
+    if let Some(err) = error {
+        ui.add_space(6.0);
+        ui.colored_label(theme::DANGER, err);
+    }
+}
+
+/// The log files the running session writes to.
+fn log_files_ui(ui: &mut egui::Ui, paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    ui.label(if paths.len() == 1 {
+        "Log file:"
+    } else {
+        "Log files:"
+    });
+    for path in paths {
+        ui.monospace(path.display().to_string());
+    }
+}
+
+/// Read-only, selectable raw output of a system tool.
+fn raw_output(ui: &mut egui::Ui, text: &str) {
+    let mut text = text;
+    ui.add(
+        egui::TextEdit::multiline(&mut text)
+            .margin(theme::TEXT_EDIT_MARGIN)
+            .font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY),
+    );
 }
 
 fn loss_color(loss: f64) -> egui::Color32 {
     if loss > 5.0 {
-        crate::theme::DANGER
+        theme::DANGER
     } else if loss > 0.0 {
-        crate::theme::WARN
+        theme::WARN
     } else {
-        crate::theme::OK
+        theme::OK
     }
 }
 
 fn status_label(ui: &mut egui::Ui, status: &str) {
     if status.starts_with("ERROR") {
-        ui.colored_label(crate::theme::DANGER, status);
+        ui.colored_label(theme::DANGER, status);
     } else if status == "TIMEOUT" || status == "TOO BIG" {
-        ui.colored_label(crate::theme::WARN, status);
+        ui.colored_label(theme::WARN, status);
     } else {
         ui.label(status);
     }
@@ -714,4 +659,39 @@ fn fmt_ms_opt(d: Option<Duration>) -> String {
 fn fmt_mmss(seconds: f64) -> String {
     let s = seconds.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_count_as_sent_only_when_a_probe_left() {
+        let mut stats = Stats::default();
+        stats.record_setup_error("DNS resolution failed");
+        assert_eq!(stats.sent, 0);
+        stats.record_error("send failed");
+        assert_eq!(stats.sent, 1);
+        assert_eq!(stats.loss_pct(), 100.0);
+    }
+
+    #[test]
+    fn a_missing_source_interface_is_an_error_not_another_interface() {
+        let ifaces = vec![IfaceChoice {
+            label: "eth1 (10.0.0.2)".to_string(),
+            source: util::IfaceSource {
+                name: "eth1".to_string(),
+                index: 3,
+                addrs: vec!["10.0.0.2".parse().unwrap()],
+            },
+        }];
+        let mut src = SourceUi {
+            sel: SourceSel::Iface("eth0".to_string()),
+            custom_ip: String::new(),
+        };
+        assert!(src.config(&ifaces).is_err());
+        src.sel = SourceSel::Iface("eth1".to_string());
+        let cfg = src.config(&ifaces).unwrap();
+        assert_eq!(cfg.iface.unwrap().name, "eth1");
+    }
 }

@@ -66,16 +66,24 @@ impl PingSession {
     }
 }
 
+/// What a ping session probes, and how.
+pub struct PingParams {
+    pub targets: Vec<String>,
+    pub interval: Duration,
+    pub timeout: Duration,
+    pub echo: EchoOptions,
+    pub source: util::SourceConfig,
+}
+
 /// Starts a continuous ping session: one thread and one log file per target.
-pub fn start(
-    targets: Vec<String>,
-    interval: Duration,
-    timeout: Duration,
-    echo: EchoOptions,
-    source: crate::util::SourceConfig,
-    log_dir: &str,
-    tx: Sender<Event>,
-) -> Result<PingSession, String> {
+pub fn start(params: PingParams, log_dir: &str, tx: Sender<Event>) -> Result<PingSession, String> {
+    let PingParams {
+        targets,
+        interval,
+        timeout,
+        echo,
+        source,
+    } = params;
     let dir = util::ensure_log_dir(log_dir, "ping")
         .map_err(|e| format!("failed to create log directory: {e}"))?;
     let stamp = util::now_file_str();
@@ -116,7 +124,6 @@ pub fn start(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn worker(
     target: String,
     interval: Duration,

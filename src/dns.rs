@@ -38,18 +38,25 @@ pub enum DnsEvent {
     Done,
 }
 
+/// What to resolve, and with which servers.
+pub struct DnsParams {
+    pub targets: Vec<String>,
+    pub rtype: String,
+    pub use_system: bool,
+    pub custom: Vec<IpAddr>,
+    pub source: util::SourceConfig,
+}
+
 /// Runs every query (target × server) in a background thread; one log file
 /// per run in logs/dns/. Returns the log file path.
-#[allow(clippy::too_many_arguments)]
-pub fn start(
-    targets: Vec<String>,
-    rtype: String,
-    use_system: bool,
-    custom: Vec<IpAddr>,
-    source: crate::util::SourceConfig,
-    log_dir: &str,
-    tx: Sender<Event>,
-) -> Result<PathBuf, String> {
+pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<PathBuf, String> {
+    let DnsParams {
+        targets,
+        rtype,
+        use_system,
+        custom,
+        source,
+    } = params;
     if targets.is_empty() {
         return Err("Enter at least one name or IP to resolve.".to_string());
     }

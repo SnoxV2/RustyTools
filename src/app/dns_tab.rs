@@ -1,14 +1,41 @@
-//! DNS page of the application.
+//! DNS page: compare answers from the system resolver and custom servers.
 
-use super::*;
+use std::net::IpAddr;
+use std::path::PathBuf;
 
-impl RustyToolsApp {
-    fn start_dns(&mut self) {
-        self.dns_error = None;
-        let targets = parse_targets(&self.dns_targets_text);
+use eframe::egui;
+
+use super::{error_label, log_files_ui, multiline_input, parse_targets, Shared, SourceUi};
+use crate::dns::{self, DnsAnswer, DnsEvent};
+use crate::theme;
+
+#[derive(Default)]
+pub(super) struct DnsTab {
+    targets_text: String,
+    results: Vec<DnsAnswer>,
+    running: bool,
+    error: Option<String>,
+    log_file: Option<PathBuf>,
+    source: SourceUi,
+}
+
+impl DnsTab {
+    pub(super) fn is_busy(&self) -> bool {
+        self.running
+    }
+
+    pub(super) fn on_event(&mut self, ev: DnsEvent) {
+        match ev {
+            DnsEvent::Answer(answer) => self.results.push(answer),
+            DnsEvent::Done => self.running = false,
+        }
+    }
+
+    fn start(&mut self, shared: &Shared) {
+        self.error = None;
         let mut custom = Vec::new();
         let mut bad = Vec::new();
-        for line in self.config.dns_custom_servers.lines() {
+        for line in shared.config.dns_custom_servers.lines() {
             let t = line.trim();
             if t.is_empty() {
                 continue;
@@ -19,129 +46,42 @@ impl RustyToolsApp {
             }
         }
         if !bad.is_empty() {
-            self.dns_error = Some(format!("Invalid DNS server address: {}", bad.join(", ")));
+            self.error = Some(format!("Invalid DNS server address: {}", bad.join(", ")));
             return;
         }
-        let source = match source_config(&self.dns_source, &self.ifaces) {
+        let source = match self.source.config(&shared.ifaces) {
             Ok(s) => s,
             Err(e) => {
-                self.dns_error = Some(e);
+                self.error = Some(e);
                 return;
             }
         };
-        match dns::start(
-            targets,
-            self.config.dns_record_type.clone(),
-            self.config.dns_use_system,
+        let params = dns::DnsParams {
+            targets: parse_targets(&self.targets_text),
+            rtype: shared.config.dns_record_type.clone(),
+            use_system: shared.config.dns_use_system,
             custom,
             source,
-            &self.config.log_dir,
-            self.tx.clone(),
-        ) {
+        };
+        match dns::start(params, &shared.config.log_dir, shared.tx.clone()) {
             Ok(path) => {
-                self.dns_log_file = Some(path);
-                self.dns_running = true;
+                self.log_file = Some(path);
+                self.running = true;
             }
-            Err(e) => self.dns_error = Some(e),
+            Err(e) => self.error = Some(e),
         }
     }
 
-    pub(super) fn ui_dns(&mut self, ctx: &egui::Context) {
+    pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
         egui::SidePanel::left("dns_side")
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.heading("DNS lookup");
-                ui.add_space(6.0);
-                ui.label("Names or IPs (one per line, IP = reverse lookup):");
-                multiline_input(
-                    ui,
-                    &mut self.dns_targets_text,
-                    !self.dns_running,
-                    6,
-                    "google.com\nsrv-ad01.mydomain.local\n192.168.1.10",
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Record type:");
-                    egui::ComboBox::from_id_salt("dns_rtype")
-                        .selected_text(&self.config.dns_record_type)
-                        .show_ui(ui, |ui| {
-                            for t in dns::RECORD_TYPES {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.config.dns_record_type,
-                                        t.to_string(),
-                                        t,
-                                    )
-                                    .changed()
-                                {
-                                    self.config_dirty = true;
-                                }
-                            }
-                        });
-                });
-                if ui
-                    .checkbox(&mut self.config.dns_use_system, "Use system DNS")
-                    .changed()
-                {
-                    self.config_dirty = true;
-                }
-                ui.label("Custom DNS servers (one per line):");
-                if multiline_input(
-                    ui,
-                    &mut self.config.dns_custom_servers,
-                    true,
-                    4,
-                    "8.8.8.8\n1.1.1.1\n192.168.1.5",
-                )
-                .changed()
-                {
-                    self.config_dirty = true;
-                }
-                self.advanced_source_ui(ui, "dns_source", Tab::Dns, !self.dns_running);
-                ui.add_space(10.0);
-
-                ui.add_enabled_ui(!self.dns_running, |ui| {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::Button::new("🔍 Resolve"),
-                        )
-                        .clicked()
-                    {
-                        self.start_dns();
-                    }
-                });
-                if self.dns_running {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("resolving…");
-                    });
-                }
-                if let Some(err) = &self.dns_error {
-                    ui.add_space(6.0);
-                    ui.colored_label(crate::theme::DANGER, err);
-                }
-
-                ui.add_space(10.0);
-                if ui.button("✖ Clear results").clicked() {
-                    self.dns_results.clear();
-                }
-                self.delete_logs_ui(ui, "dns", !self.dns_running);
-
-                if let Some(path) = &self.dns_log_file {
-                    ui.add_space(10.0);
-                    ui.label("Log file:");
-                    ui.monospace(path.display().to_string());
-                }
-            });
+            .show(ctx, |ui| self.side_panel(ui, shared));
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);
-            if self.dns_results.is_empty() {
+            if self.results.is_empty() {
                 ui.label(
                     "Run a lookup to compare answers from the system resolver and/or \
                      custom DNS servers (public resolvers, local AD, …).",
@@ -151,34 +91,118 @@ impl RustyToolsApp {
             egui::ScrollArea::both()
                 .id_salt("dns_scroll")
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    egui::Grid::new("dns_results")
-                        .striped(true)
-                        .min_col_width(60.0)
-                        .show(ui, |ui| {
-                            for header in ["Time", "Query", "Type", "Server", "Duration", "Answer"]
-                            {
-                                ui.strong(header);
-                            }
-                            ui.end_row();
-                            for answer in &self.dns_results {
-                                ui.label(&answer.timestamp);
-                                ui.label(&answer.query);
-                                ui.label(&answer.rtype);
-                                ui.label(&answer.server);
-                                ui.label(format!("{:.1} ms", answer.duration_ms));
-                                match &answer.error {
-                                    Some(e) => {
-                                        ui.colored_label(crate::theme::DANGER, e);
-                                    }
-                                    None => {
-                                        ui.label(answer.records.join("\n"));
-                                    }
-                                }
-                                ui.end_row();
-                            }
-                        });
+                .show(ui, |ui| self.results_table(ui));
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        let running = self.running;
+        ui.add_space(6.0);
+        ui.heading("DNS lookup");
+        ui.add_space(6.0);
+        ui.label("Names or IPs (one per line, IP = reverse lookup):");
+        multiline_input(
+            ui,
+            &mut self.targets_text,
+            !running,
+            6,
+            "google.com\nsrv-ad01.mydomain.local\n192.168.1.10",
+        );
+        ui.add_space(6.0);
+
+        let cfg = &mut shared.config;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Record type:");
+            egui::ComboBox::from_id_salt("dns_rtype")
+                .selected_text(&cfg.dns_record_type)
+                .show_ui(ui, |ui| {
+                    for t in dns::RECORD_TYPES {
+                        changed |= ui
+                            .selectable_value(&mut cfg.dns_record_type, t.to_string(), t)
+                            .changed();
+                    }
                 });
         });
+        changed |= ui
+            .checkbox(&mut cfg.dns_use_system, "Use system DNS")
+            .changed();
+        ui.label("Custom DNS servers (one per line):");
+        changed |= multiline_input(
+            ui,
+            &mut cfg.dns_custom_servers,
+            true,
+            4,
+            "8.8.8.8\n1.1.1.1\n192.168.1.5",
+        )
+        .changed();
+        if changed {
+            shared.config_changed();
+        }
+        shared.advanced_source_ui(
+            ui,
+            "dns_source",
+            &mut self.source,
+            !running,
+            false,
+            Some("Applies to custom DNS servers only."),
+        );
+        ui.add_space(10.0);
+
+        ui.add_enabled_ui(!running, |ui| {
+            if ui
+                .add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::Button::new("🔍 Resolve"),
+                )
+                .clicked()
+            {
+                self.start(shared);
+            }
+        });
+        if running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("resolving…");
+            });
+        }
+        error_label(ui, self.error.as_deref());
+
+        ui.add_space(10.0);
+        if ui.button("✖ Clear results").clicked() {
+            self.results.clear();
+        }
+        shared.delete_logs_ui(ui, "dns", !running);
+        if let Some(path) = &self.log_file {
+            log_files_ui(ui, std::slice::from_ref(path));
+        }
+    }
+
+    fn results_table(&self, ui: &mut egui::Ui) {
+        egui::Grid::new("dns_results")
+            .striped(true)
+            .min_col_width(60.0)
+            .show(ui, |ui| {
+                for header in ["Time", "Query", "Type", "Server", "Duration", "Answer"] {
+                    ui.strong(header);
+                }
+                ui.end_row();
+                for answer in &self.results {
+                    ui.label(&answer.timestamp);
+                    ui.label(&answer.query);
+                    ui.label(&answer.rtype);
+                    ui.label(&answer.server);
+                    ui.label(format!("{:.1} ms", answer.duration_ms));
+                    match &answer.error {
+                        Some(e) => {
+                            ui.colored_label(theme::DANGER, e);
+                        }
+                        None => {
+                            ui.label(answer.records.join("\n"));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
     }
 }
