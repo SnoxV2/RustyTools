@@ -34,6 +34,8 @@ pub struct DnsAnswer {
 }
 
 pub enum DnsEvent {
+    /// The name servers the "system" resolver of this run queries.
+    SystemServers(Vec<IpAddr>),
     Answer(DnsAnswer),
     Done,
 }
@@ -78,8 +80,18 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
 
         let mut servers: Vec<(String, Resolver)> = Vec::new();
         if use_system {
-            match Resolver::from_system_conf() {
-                Ok(r) => servers.push(("system".to_string(), r)),
+            match system_resolver(&opts) {
+                Ok((resolver, ips)) => {
+                    let list: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
+                    let _ = writeln!(
+                        file,
+                        "[{}] system DNS servers: {}",
+                        util::now_str(),
+                        list.join(", ")
+                    );
+                    let _ = tx.send(Event::Dns(DnsEvent::SystemServers(ips)));
+                    servers.push(("system".to_string(), resolver));
+                }
                 Err(e) => setup_error(
                     &mut file,
                     &tx,
@@ -165,6 +177,77 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
     Ok(path)
 }
 
+/// The resolver of the "system DNS" mode, and the servers it queries.
+///
+/// Built from the system configuration (search domains, rotation) but with
+/// our own server list: on Windows, hickory's `from_system_conf` takes the
+/// DNS servers of *every* adapter, disconnected ones included, and Windows
+/// gives those the placeholder servers fec0:0:0:ffff::1-3. They never
+/// answer, so each one a query tried cost a 5 s timeout (5, 10, 15 s
+/// "system" lookups).
+fn system_resolver(opts: &ResolverOpts) -> Result<(Resolver, Vec<IpAddr>), String> {
+    let (config, system_opts) =
+        hickory_resolver::system_conf::read_system_conf().map_err(|e| e.to_string())?;
+    let ips = system_name_servers(&config);
+    if ips.is_empty() {
+        return Err("no DNS server configured on an active interface".to_string());
+    }
+    let mut group = NameServerConfigGroup::new();
+    for ip in &ips {
+        for protocol in [Protocol::Udp, Protocol::Tcp] {
+            group.push(NameServerConfig::new(SocketAddr::new(*ip, 53), protocol));
+        }
+    }
+    let config =
+        ResolverConfig::from_parts(config.domain().cloned(), config.search().to_vec(), group);
+    let mut opts = opts.clone();
+    opts.rotate = system_opts.rotate;
+    opts.ndots = system_opts.ndots;
+    let resolver = Resolver::new(config, opts).map_err(|e| e.to_string())?;
+    Ok((resolver, ips))
+}
+
+/// Windows: the DNS servers of the interfaces that are up (not loopback),
+/// in interface order, without duplicates.
+#[cfg(windows)]
+fn system_name_servers(_config: &ResolverConfig) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for itf in netdev::get_interfaces() {
+        if !itf.is_up() || itf.is_loopback() {
+            continue;
+        }
+        for ip in &itf.dns_servers {
+            if is_real_dns_server(ip) && !ips.contains(ip) {
+                ips.push(*ip);
+            }
+        }
+    }
+    ips
+}
+
+/// Unix: the servers of resolv.conf, as read by hickory.
+#[cfg(not(windows))]
+fn system_name_servers(config: &ResolverConfig) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for ns in config.name_servers() {
+        let ip = ns.socket_addr.ip();
+        if is_real_dns_server(&ip) && !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+/// Rejects the addresses that are never a working DNS server: unspecified,
+/// and the fec0:0:0:ffff::/48 placeholders (deprecated site-local) that
+/// Windows lists on adapters without DNS configuration.
+fn is_real_dns_server(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !v4.is_unspecified(),
+        IpAddr::V6(v6) => !v6.is_unspecified() && v6.segments()[..4] != [0xfec0, 0, 0, 0xffff],
+    }
+}
+
 /// Logs and reports a resolver that could not be set up for `server`.
 fn setup_error(file: &mut File, tx: &Sender<Event>, rtype: &str, server: &str, error: String) {
     let answer = DnsAnswer {
@@ -191,4 +274,47 @@ fn log_answer(file: &mut File, a: &DnsAnswer) {
         a.timestamp, a.server, a.rtype, a.query, a.duration_ms
     );
     let _ = file.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_placeholder_dns_servers_are_rejected() {
+        for dead in ["fec0:0:0:ffff::1", "fec0:0:0:ffff::3", "0.0.0.0", "::"] {
+            assert!(!is_real_dns_server(&dead.parse().unwrap()), "{dead}");
+        }
+        for real in [
+            "192.168.1.254",
+            "1.1.1.1",
+            "fd0f:ee:b0::1",
+            "2001:4860:4860::8888",
+        ] {
+            assert!(is_real_dns_server(&real.parse().unwrap()), "{real}");
+        }
+    }
+
+    /// The system resolver must answer without the 5 s timeouts of dead
+    /// servers. Needs network access: `cargo test -- --ignored live_system_dns`.
+    #[test]
+    #[ignore = "needs network access"]
+    fn live_system_dns_answers_quickly() {
+        let mut opts = ResolverOpts::default();
+        opts.timeout = Duration::from_secs(3);
+        opts.attempts = 1;
+        let (resolver, ips) = system_resolver(&opts).expect("system resolver");
+        eprintln!("system DNS servers: {ips:?}");
+        for name in ["google.fr", "cloudflare.com", "github.com", "rust-lang.org"] {
+            let started = Instant::now();
+            let answer = resolver.lookup(name, RecordType::A);
+            let took = started.elapsed();
+            eprintln!(
+                "{name}: {took:?} {:?}",
+                answer.as_ref().map(|l| l.iter().count())
+            );
+            assert!(answer.is_ok(), "{name}: {answer:?}");
+            assert!(took < Duration::from_secs(2), "{name} took {took:?}");
+        }
+    }
 }

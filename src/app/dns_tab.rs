@@ -17,6 +17,8 @@ pub(super) struct DnsTab {
     error: Option<String>,
     log_file: Option<PathBuf>,
     source: SourceUi,
+    /// Servers the system resolver queried during the last run.
+    system_servers: Option<Vec<IpAddr>>,
 }
 
 impl DnsTab {
@@ -26,6 +28,7 @@ impl DnsTab {
 
     pub(super) fn on_event(&mut self, ev: DnsEvent) {
         match ev {
+            DnsEvent::SystemServers(ips) => self.system_servers = Some(ips),
             DnsEvent::Answer(answer) => self.results.push(answer),
             DnsEvent::Done => self.running = false,
         }
@@ -127,6 +130,11 @@ impl DnsTab {
         changed |= ui
             .checkbox(&mut cfg.dns_use_system, "Use system DNS")
             .changed();
+        if let Some(ips) = &self.system_servers {
+            let list: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
+            ui.weak(format!("System servers: {}", list.join(", ")))
+                .on_hover_text("DNS servers of the active interfaces, queried by \"system\"");
+        }
         ui.label("Custom DNS servers (one per line):");
         changed |= multiline_input(
             ui,
