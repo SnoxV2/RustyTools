@@ -145,6 +145,18 @@ default behavior (system routing) is unchanged unless you opt in:
   Only files matching its own names are deleted and folders are removed only
   when empty, so nothing else is ever touched
 
+## Download
+
+Windows and macOS binaries are attached to each
+[release](https://github.com/SnoxV2/RustyTools/releases). Linux: build from
+source (below).
+
+[Code signing policy](CODE_SIGNING_POLICY.md): the Windows executable is
+being set up for signing — free code signing provided by
+[SignPath.io](https://about.signpath.io), certificate by
+[SignPath Foundation](https://signpath.org). The macOS binary is not signed:
+Gatekeeper blocks its first launch (right-click it and choose Open).
+
 ## Building
 
 Requires [Rust](https://rustup.rs) 1.88 or later. On Windows, the MSVC
