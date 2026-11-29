@@ -63,8 +63,13 @@ fn install_fonts(ctx: &egui::Context) {
         ZILLA_BOLD.to_owned(),
         egui::FontData::from_static(include_bytes!("../assets/fonts/ZillaSlab-Bold.ttf")).into(),
     );
-    fonts.families.insert(FontFamily::Name(ZILLA.into()), vec![ZILLA.to_owned()]);
-    fonts.families.insert(FontFamily::Name(ZILLA_BOLD.into()), vec![ZILLA_BOLD.to_owned()]);
+    fonts
+        .families
+        .insert(FontFamily::Name(ZILLA.into()), vec![ZILLA.to_owned()]);
+    fonts.families.insert(
+        FontFamily::Name(ZILLA_BOLD.into()),
+        vec![ZILLA_BOLD.to_owned()],
+    );
     ctx.set_fonts(fonts);
 }
 

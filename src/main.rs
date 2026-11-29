@@ -8,6 +8,7 @@ mod dns;
 #[cfg(unix)]
 mod icmp;
 mod logo;
+mod mtu;
 mod netconfig;
 mod packet;
 mod ping;

@@ -33,7 +33,13 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
             let px = x as f32 + 0.5;
             let py = y as f32 + 0.5;
 
-            let tile_cov = coverage(-rounded_box_sdf(px - center, py - center, half, half, radius));
+            let tile_cov = coverage(-rounded_box_sdf(
+                px - center,
+                py - center,
+                half,
+                half,
+                radius,
+            ));
             if tile_cov <= 0.0 {
                 continue;
             }
@@ -56,7 +62,11 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
 /// Window/dock icon at a comfortable resolution.
 pub fn icon() -> eframe::egui::IconData {
     let size = 256;
-    eframe::egui::IconData { rgba: render_rgba(size), width: size, height: size }
+    eframe::egui::IconData {
+        rgba: render_rgba(size),
+        width: size,
+        height: size,
+    }
 }
 
 fn draw_r(buf: &mut [u8], size: u32, center: f32, ink: [u8; 3]) {
@@ -66,7 +76,9 @@ fn draw_r(buf: &mut [u8], size: u32, center: f32, ink: [u8; 3]) {
     };
     let scale = PxScale::from(size as f32 * 0.62);
     let glyph = font.glyph_id('R').with_scale(scale);
-    let Some(outlined) = font.outline_glyph(glyph) else { return };
+    let Some(outlined) = font.outline_glyph(glyph) else {
+        return;
+    };
     let b = outlined.px_bounds();
     // Center the glyph's ink box on the tile.
     let off_x = center - (b.min.x + b.width() / 2.0);

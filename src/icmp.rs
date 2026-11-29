@@ -49,8 +49,16 @@ impl Pinger {
         echo: crate::ping::EchoOptions,
     ) -> Result<Self, String> {
         let bind_ip = source.bind_ip_for(&ip)?;
-        let domain = if ip.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
-        let proto = if ip.is_ipv4() { Protocol::ICMPV4 } else { Protocol::ICMPV6 };
+        let domain = if ip.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let proto = if ip.is_ipv4() {
+            Protocol::ICMPV4
+        } else {
+            Protocol::ICMPV6
+        };
 
         // Unprivileged ICMP datagram socket first, raw socket as fallback.
         let (sock, dgram) = match Socket::new(domain, Type::DGRAM, Some(proto)) {
@@ -129,7 +137,9 @@ impl Pinger {
             if now >= deadline {
                 return Err(PingError::Timeout);
             }
-            let _ = self.sock.set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))));
+            let _ = self
+                .sock
+                .set_read_timeout(Some((deadline - now).max(Duration::from_millis(1))));
             match self.sock.recv(&mut buf) {
                 Ok(n) => {
                     let data = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, n) };
@@ -226,7 +236,9 @@ fn set_dont_fragment(sock: &Socket) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     let (option, value): (libc::c_int, libc::c_int) = (28, 1);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    return Err(std::io::Error::other("Don't Fragment is not supported on this system"));
+    return Err(std::io::Error::other(
+        "Don't Fragment is not supported on this system",
+    ));
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let ret = unsafe {
@@ -256,7 +268,9 @@ fn map_io_error(e: std::io::Error, context: &str) -> PingError {
     // EHOSTDOWN(64/112), EHOSTUNREACH(65/113), ENETUNREACH(51/101),
     // ENETDOWN(50/100), ECONNREFUSED — macOS/Linux values.
     const LOSS_ERRNOS: [i32; 9] = [50, 51, 64, 65, 100, 101, 111, 112, 113];
-    if e.raw_os_error().is_some_and(|code| LOSS_ERRNOS.contains(&code)) {
+    if e.raw_os_error()
+        .is_some_and(|code| LOSS_ERRNOS.contains(&code))
+    {
         PingError::Timeout
     } else {
         PingError::Other(format!("{context}: {e}"))
@@ -306,8 +320,15 @@ mod tests {
 
     #[test]
     fn localhost_replies() {
-        let pinger = Pinger::new("127.0.0.1".parse().unwrap(), &default_source(), Default::default()).unwrap();
-        let rtt = pinger.ping(1, Duration::from_secs(2)).expect("localhost must reply");
+        let pinger = Pinger::new(
+            "127.0.0.1".parse().unwrap(),
+            &default_source(),
+            Default::default(),
+        )
+        .unwrap();
+        let rtt = pinger
+            .ping(1, Duration::from_secs(2))
+            .expect("localhost must reply");
         assert!(rtt < Duration::from_secs(1));
     }
 
@@ -317,23 +338,31 @@ mod tests {
             ip: Some("127.0.0.1".parse().unwrap()),
             iface: None,
         };
-        let pinger = Pinger::new("127.0.0.1".parse().unwrap(), &source, Default::default()).unwrap();
-        pinger.ping(1, Duration::from_secs(2)).expect("bound localhost ping must reply");
+        let pinger =
+            Pinger::new("127.0.0.1".parse().unwrap(), &source, Default::default()).unwrap();
+        pinger
+            .ping(1, Duration::from_secs(2))
+            .expect("bound localhost ping must reply");
     }
 
     #[test]
     fn dead_address_does_not_reply() {
         // 192.0.2.1 (TEST-NET-1, RFC 5737) must never answer: any Ok here
         // means we matched a packet that was not ours.
-        let pinger = Pinger::new("192.0.2.1".parse().unwrap(), &default_source(), Default::default()).unwrap();
-        let started = Instant::now();
+        let pinger = Pinger::new(
+            "192.0.2.1".parse().unwrap(),
+            &default_source(),
+            Default::default(),
+        )
+        .unwrap();
+        // No timing assertion: a router may answer "unreachable" at once,
+        // which is reported as loss (Timeout) before the deadline.
         match pinger.ping(7, Duration::from_secs(2)) {
             Ok(_) => panic!("got a reply from TEST-NET-1: reply matching is broken"),
             Err(PingError::Timeout) => {}
             Err(PingError::TooBig) => panic!("a default-size probe cannot be too big"),
             Err(PingError::Other(e)) => panic!("unexpected fatal error: {e}"),
         }
-        assert!(started.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
@@ -341,12 +370,22 @@ mod tests {
         // One responsive target and one dead target probed at the same time:
         // the dead one must stay dead even while replies are flowing in.
         let alive = std::thread::spawn(|| {
-            let pinger = Pinger::new("127.0.0.1".parse().unwrap(), &default_source(), Default::default()).unwrap();
+            let pinger = Pinger::new(
+                "127.0.0.1".parse().unwrap(),
+                &default_source(),
+                Default::default(),
+            )
+            .unwrap();
             for seq in 0..20 {
                 let _ = pinger.ping(seq, Duration::from_millis(200));
             }
         });
-        let pinger = Pinger::new("192.0.2.1".parse().unwrap(), &default_source(), Default::default()).unwrap();
+        let pinger = Pinger::new(
+            "192.0.2.1".parse().unwrap(),
+            &default_source(),
+            Default::default(),
+        )
+        .unwrap();
         for seq in 0..3 {
             assert!(
                 pinger.ping(seq, Duration::from_millis(700)).is_err(),

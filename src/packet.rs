@@ -66,7 +66,11 @@ impl PacketSession {
 
 /// Sends `count` packets in a background thread; every result line goes to
 /// the log file and to the UI.
-pub fn start(params: PacketParams, log_dir: &str, tx: Sender<Event>) -> Result<PacketSession, String> {
+pub fn start(
+    params: PacketParams,
+    log_dir: &str,
+    tx: Sender<Event>,
+) -> Result<PacketSession, String> {
     if params.target.trim().is_empty() {
         return Err("Enter a destination (IP or FQDN).".to_string());
     }
@@ -118,7 +122,11 @@ pub fn start(params: PacketParams, log_dir: &str, tx: Sender<Event>) -> Result<P
         }
     });
 
-    Ok(PacketSession { stop, handle, log_file: path })
+    Ok(PacketSession {
+        stop,
+        handle,
+        log_file: path,
+    })
 }
 
 /// Sends one packet from `bind_ip` (None = system routing) and describes the
@@ -142,8 +150,11 @@ fn send_one(
     match proto {
         Proto::Udp => {
             let sock = UdpSocket::bind(local).map_err(bind_err)?;
-            sock.connect(dst).map_err(|e| format!("cannot reach {dst}: {e}"))?;
-            let sent = sock.send(payload).map_err(|e| format!("send failed: {e}"))?;
+            sock.connect(dst)
+                .map_err(|e| format!("cannot reach {dst}: {e}"))?;
+            let sent = sock
+                .send(payload)
+                .map_err(|e| format!("send failed: {e}"))?;
             let from = sock.local_addr().map_err(|e| e.to_string())?;
             let _ = sock.set_read_timeout(Some(TIMEOUT));
             let reply = describe_reply(sock.recv(&mut buf), &buf, started);
@@ -156,18 +167,23 @@ fn send_one(
             if bind_ip.is_some() {
                 sock.bind(&local.into()).map_err(bind_err)?;
             }
-            sock.connect_timeout(&dst.into(), CONNECT_TIMEOUT).map_err(|e| match e.kind() {
-                std::io::ErrorKind::ConnectionRefused => "connection refused (port closed)".to_string(),
-                std::io::ErrorKind::TimedOut => "connection timed out".to_string(),
-                _ => format!("connection failed: {e}"),
-            })?;
+            sock.connect_timeout(&dst.into(), CONNECT_TIMEOUT)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => {
+                        "connection refused (port closed)".to_string()
+                    }
+                    std::io::ErrorKind::TimedOut => "connection timed out".to_string(),
+                    _ => format!("connection failed: {e}"),
+                })?;
             let connect_ms = started.elapsed().as_secs_f64() * 1000.0;
             let mut stream: TcpStream = sock.into();
             let from = stream.local_addr().map_err(|e| e.to_string())?;
             if payload.is_empty() {
                 return Ok(format!("from {from}: connected in {connect_ms:.1} ms"));
             }
-            stream.write_all(payload).map_err(|e| format!("send failed: {e}"))?;
+            stream
+                .write_all(payload)
+                .map_err(|e| format!("send failed: {e}"))?;
             let _ = stream.set_read_timeout(Some(TIMEOUT));
             let reply = describe_reply(stream.read(&mut buf), &buf, started);
             Ok(format!(
@@ -216,7 +232,10 @@ mod tests {
             udp.send_to(&buf[..n], from).unwrap();
         });
         let out = send_one(Proto::Udp, udp_addr, Some(source), b"ping").unwrap();
-        assert!(out.contains("from 127.0.0.1:") && out.contains("reply 4 byte(s)"), "{out}");
+        assert!(
+            out.contains("from 127.0.0.1:") && out.contains("reply 4 byte(s)"),
+            "{out}"
+        );
 
         // TCP echo server.
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -229,10 +248,16 @@ mod tests {
             s.write_all(&buf[..n]).unwrap();
         });
         let out = send_one(Proto::Tcp, tcp_addr, Some(source), b"hello").unwrap();
-        assert!(out.contains("connected in") && out.contains("reply 5 byte(s)"), "{out}");
+        assert!(
+            out.contains("connected in") && out.contains("reply 5 byte(s)"),
+            "{out}"
+        );
 
         // Closed TCP port: reported as refused, not as a timeout.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let err = send_one(Proto::Tcp, closed, None, b"").unwrap_err();
         assert!(err.contains("refused"), "{err}");
     }

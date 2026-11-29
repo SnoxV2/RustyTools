@@ -19,6 +19,10 @@ pub struct AppConfig {
     pub dns_use_system: bool,
     pub dns_custom_servers: String,
     pub dns_record_type: String,
+    pub mtu_target: String,
+    pub mtu_max: u16,
+    pub mtu_attempts: u8,
+    pub mtu_timeout_s: f32,
 }
 
 impl Default for AppConfig {
@@ -36,6 +40,10 @@ impl Default for AppConfig {
             dns_use_system: true,
             dns_custom_servers: "8.8.8.8\n1.1.1.1".to_string(),
             dns_record_type: "A".to_string(),
+            mtu_target: "1.1.1.1".to_string(),
+            mtu_max: 1500,
+            mtu_attempts: 3,
+            mtu_timeout_s: 1.0,
         }
     }
 }
@@ -103,7 +111,8 @@ pub fn remove_traces(log_dir: &str) -> Result<(), String> {
 /// Stops at the first folder that is not ours, e.g. AppData/Roaming.
 fn remove_empty_app_dirs(dir: &Path) {
     let ours = |p: &Path| {
-        p.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("rustytools"))
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().to_lowercase().contains("rustytools"))
     };
     // The config folder itself is ours even when it is just called "config".
     let mut current = Some(dir).filter(|d| ours(d) || d.parent().is_some_and(ours));

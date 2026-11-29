@@ -2,7 +2,9 @@
 name = "rustytools"
 version = "1.0.1"
 edition = "2021"
-description = "Outil de diagnostic réseau pour administrateurs (ping, traceroute, configuration réseau)"
+# slice::as_chunks (ICMP checksum) and some dependencies need Rust 1.88.
+rust-version = "1.88"
+description = "Network diagnostics tool for administrators (ping, traceroute, DNS, ARP, network configuration)"
 license = "MIT"
 
 [dependencies]

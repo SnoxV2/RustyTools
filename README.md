@@ -33,14 +33,21 @@ application (egui), cross-platform: **Windows, macOS, Linux**.
   is set and the packet exceeds the path MTU, or `ERROR: …`)
 
 Jitter is the variation between two consecutive RTTs; the table shows the
-session average.
+session average. `TOO_BIG` replies are answers about the path, not packet
+loss: they get their own **Too big** column and amber markers on the graph,
+and the loss % does not count them.
 
 ### 🛣 Traceroute (MTR-style)
-- **WinMTR / PingPlotter-style live view**: the path is discovered once with
-  the system traceroute, then every responding hop is probed continuously —
-  each hop row shows loss %, sent, last/avg/best/worst latency and jitter
+- **WinMTR / PingPlotter-style live view**: the path is discovered with the
+  system traceroute and every responding hop is probed continuously — each
+  hop row shows loss %, sent, last/avg/best/worst latency and jitter
+- Probing starts right away: the destination from the first second, each
+  hop as soon as discovery reports it (no waiting for a slow discovery)
+- The path is **re-checked every 60 s**: after a route change the table
+  shows the new hops and probes them; statistics are kept per address
 - Configurable hop limit (max hops), probe interval and probe timeout
-- Optional reverse DNS on hops
+- Optional reverse DNS on hops (resolved in the background, without
+  delaying the probes)
 - **ICMP rate limiting detection**: many routers limit the ICMP replies they
   send, which shows as loss on that hop only. Loss that does not carry on to
   the following hops is greyed out and marked "rate-limited?"; real loss shows
@@ -51,7 +58,27 @@ session average.
 - Path discovery uses the system tool: `tracert` (Windows), `traceroute`
   (macOS/Linux), with a `tracepath` fallback on Linux
 
-### Advanced source selection (Ping, Traceroute, DNS)
+### 📏 MTU test
+- Finds the **path MTU** toward a target beyond the internet exit (1.1.1.1
+  by default) and the **TCP MSS** that follows (MTU − 40 for IPv4, MTU − 60
+  for IPv6), e.g. to set a router's WAN MTU and MSS clamping
+- Pings with the Don't Fragment flag and a **binary search** on the size
+  (about 12 probes for a 1500-byte maximum); one byte above a passing
+  maximum tells "exactly 1500" from "at least" (jumbo frames, up to 9000)
+- A size is too big when it is refused (local interface, or a router's
+  "fragmentation needed") or when **every attempt** goes unanswered (a path
+  that silently drops big packets); several attempts per size keep an
+  ordinary loss from being taken for "too big"
+- Names the usual cause of the result (PPPoE 1492, GRE 1476, IP-in-IP 1480,
+  WireGuard 1420, VPN/IPsec overhead…) and gives the system `ping` command
+  to check it by hand
+- IPv4 targets (Don't Fragment is an IPv4 flag); source interface/IP
+  selectable in **Advanced**
+- Every probe logged to `logs/mtu/mtu_<date>_<target>.csv`
+  (`timestamp;target;ip;payload;packet_size;attempt;result;rtt_ms`, plus a
+  `# result:` summary line)
+
+### Advanced source selection (Ping, Traceroute, DNS, MTU test)
 Each of these tabs has an **Advanced** section to pick the probe source —
 default behavior (system routing) is unchanged unless you opt in:
 - **Source interface**: choose among the detected interfaces (refreshable
@@ -108,7 +135,7 @@ default behavior (system routing) is unchanged unless you opt in:
 - Log folder, selected with the native folder picker
 - Settings (log folder, intervals, timeouts, hop limit, …) are saved
   automatically in the platform config directory and persist across restarts
-- The `ping/`, `traceroute/`, `dns/`, `arp/`, `packet/` and `netconfig/`
+- The `ping/`, `traceroute/`, `mtu/`, `dns/`, `arp/`, `packet/` and `netconfig/`
   subfolders are created automatically inside the log folder
 - Every feature page has a **Delete log files** button (with confirmation)
   that empties its own log subfolder, plus a **Clear results** button for
@@ -120,7 +147,13 @@ default behavior (system routing) is unchanged unless you opt in:
 
 ## Building
 
-Requires [Rust](https://rustup.rs) (2021 edition).
+Requires [Rust](https://rustup.rs) 1.88 or later. On Windows, the MSVC
+toolchain also needs the Visual Studio Build Tools ("Desktop development
+with C++").
+
+Checks run by the CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings` and `cargo test`. A live traceroute test needs network access and
+is skipped by default: `cargo test -- --ignored --nocapture live_trace`.
 
 ```bash
 cargo build --release
@@ -149,7 +182,7 @@ If neither mode is available, the error is shown in the UI with the fix.
 ## Logs
 
 All files are written under the log folder configured in Settings
-(`Documents/RustyTools/logs` by default), in the `ping/`, `traceroute/`,
+(`Documents/RustyTools/logs` by default), in the `ping/`, `traceroute/`, `mtu/`,
 `dns/`, `arp/`, `packet/` and `netconfig/` subfolders. Every line is timestamped with
 millisecond precision.
 

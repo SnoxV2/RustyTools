@@ -36,7 +36,11 @@ pub struct NetReport {
 }
 
 fn prefix_to_mask(prefix: u8) -> Ipv4Addr {
-    let bits: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix.min(32) as u32) };
+    let bits: u32 = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix.min(32) as u32)
+    };
     Ipv4Addr::from(bits)
 }
 
@@ -60,7 +64,11 @@ pub fn gather() -> NetReport {
                 )
             })
             .collect();
-        let ipv6 = itf.ipv6.iter().map(|net| format!("{}/{}", net.addr(), net.prefix_len())).collect();
+        let ipv6 = itf
+            .ipv6
+            .iter()
+            .map(|net| format!("{}/{}", net.addr(), net.prefix_len()))
+            .collect();
         let gateway = itf.gateway.as_ref().map(|gw| {
             let v4: Vec<String> = gw.ipv4.iter().map(|ip| ip.to_string()).collect();
             let v6: Vec<String> = gw.ipv6.iter().map(|ip| ip.to_string()).collect();
@@ -90,7 +98,11 @@ pub fn gather() -> NetReport {
     }
     // Default and active interfaces first.
     interfaces.sort_by_key(|i| {
-        (!i.is_default, !i.is_up, i.friendly_name.clone().unwrap_or_else(|| i.name.clone()))
+        (
+            !i.is_default,
+            !i.is_up,
+            i.friendly_name.clone().unwrap_or_else(|| i.name.clone()),
+        )
     });
 
     let (domain, mut extra_dns) = domain_and_dns();
@@ -118,7 +130,12 @@ pub fn gather() -> NetReport {
 fn domain_and_dns() -> (Option<String>, Vec<String>) {
     #[cfg(windows)]
     {
-        (std::env::var("USERDNSDOMAIN").ok().filter(|s| !s.is_empty()), Vec::new())
+        (
+            std::env::var("USERDNSDOMAIN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            Vec::new(),
+        )
     }
     #[cfg(unix)]
     {
@@ -236,7 +253,9 @@ fn parse_routes_iproute(raw: &str) -> Vec<RouteEntry> {
         }
         out.push(RouteEntry {
             destination: t[0].to_string(),
-            gateway: util::token_after(&t, "via").unwrap_or("on-link").to_string(),
+            gateway: util::token_after(&t, "via")
+                .unwrap_or("on-link")
+                .to_string(),
             interface: util::token_after(&t, "dev").unwrap_or("?").to_string(),
             info: info.join(", "),
             is_ipv6: is_v6 || t[0].contains(':'),
@@ -301,16 +320,25 @@ fn raw_sections(routes_raw: &str) -> Vec<(String, String)> {
     #[cfg(windows)]
     {
         vec![
-            ("ipconfig /all".to_string(), util::run_capture("ipconfig", &["/all"])),
+            (
+                "ipconfig /all".to_string(),
+                util::run_capture("ipconfig", &["/all"]),
+            ),
             ("route print".to_string(), routes_raw.to_string()),
         ]
     }
     #[cfg(target_os = "macos")]
     {
         vec![
-            ("ifconfig -a".to_string(), util::run_capture("ifconfig", &["-a"])),
+            (
+                "ifconfig -a".to_string(),
+                util::run_capture("ifconfig", &["-a"]),
+            ),
             ("netstat -rn".to_string(), routes_raw.to_string()),
-            ("scutil --dns".to_string(), util::run_capture("scutil", &["--dns"])),
+            (
+                "scutil --dns".to_string(),
+                util::run_capture("scutil", &["--dns"]),
+            ),
         ]
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -333,7 +361,10 @@ pub fn report_text(report: &NetReport) -> String {
         report.generated_at
     ));
     s.push_str(&format!("Hostname : {}\n", report.hostname));
-    s.push_str(&format!("Domain   : {}\n", report.domain.as_deref().unwrap_or("(none)")));
+    s.push_str(&format!(
+        "Domain   : {}\n",
+        report.domain.as_deref().unwrap_or("(none)")
+    ));
     s.push_str(&format!(
         "DNS      : {}\n\n",
         if report.dns_servers.is_empty() {
@@ -353,9 +384,16 @@ pub fn report_text(report: &NetReport) -> String {
                 .filter(|f| *f != &itf.name)
                 .map(|f| format!(" ({f})"))
                 .unwrap_or_default(),
-            if itf.is_default { "  [default interface]" } else { "" }
+            if itf.is_default {
+                "  [default interface]"
+            } else {
+                ""
+            }
         ));
-        s.push_str(&format!("  State   : {}\n", if itf.is_up { "UP" } else { "DOWN" }));
+        s.push_str(&format!(
+            "  State   : {}\n",
+            if itf.is_up { "UP" } else { "DOWN" }
+        ));
         s.push_str(&format!("  Type    : {}\n", itf.if_type));
         if let Some(mac) = &itf.mac {
             s.push_str(&format!("  MAC     : {mac}\n"));
@@ -379,8 +417,7 @@ pub fn report_text(report: &NetReport) -> String {
         s.push_str(&report.routes_raw);
     } else {
         for (label, v6) in [("IPv4", false), ("IPv6", true)] {
-            let rows: Vec<&RouteEntry> =
-                report.routes.iter().filter(|r| r.is_ipv6 == v6).collect();
+            let rows: Vec<&RouteEntry> = report.routes.iter().filter(|r| r.is_ipv6 == v6).collect();
             if rows.is_empty() {
                 continue;
             }
@@ -481,7 +518,10 @@ Persistent Routes:
         assert_eq!(v4[2].info, "metric 21");
         assert_eq!(v6.len(), 3);
         // Gateway wrapped onto the next line.
-        assert_eq!(v6[2].destination, "2a01:e0a:11b2:9590:203c:bb5a:4d36:9a4c/128");
+        assert_eq!(
+            v6[2].destination,
+            "2a01:e0a:11b2:9590:203c:bb5a:4d36:9a4c/128"
+        );
         assert_eq!(v6[2].gateway, "On-link");
     }
 
