@@ -241,7 +241,7 @@ fn system_name_servers(config: &ResolverConfig) -> Vec<IpAddr> {
 /// Rejects the addresses that are never a working DNS server: unspecified,
 /// and the fec0:0:0:ffff::/48 placeholders (deprecated site-local) that
 /// Windows lists on adapters without DNS configuration.
-fn is_real_dns_server(ip: &IpAddr) -> bool {
+pub(crate) fn is_real_dns_server(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => !v4.is_unspecified(),
         IpAddr::V6(v6) => !v6.is_unspecified() && v6.segments()[..4] != [0xfec0, 0, 0, 0xffff],

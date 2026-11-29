@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
-use super::{error_label, log_files_ui, multiline_input, parse_targets, Shared, SourceUi};
+use super::{
+    error_label, log_files_ui, multiline_input, parse_targets, run_button, Shared, SourceUi,
+};
 use crate::dns::{self, DnsAnswer, DnsEvent};
 use crate::theme;
 
@@ -77,25 +79,28 @@ impl DnsTab {
 
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
         egui::SidePanel::left("dns_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| self.side_panel(ui, shared));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            if self.results.is_empty() {
-                ui.label(
-                    "Run a lookup to compare answers from the system resolver and/or \
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                if self.results.is_empty() {
+                    ui.label(
+                        "Run a lookup to compare answers from the system resolver and/or \
                      custom DNS servers (public resolvers, local AD, …).",
-                );
-                return;
-            }
-            egui::ScrollArea::both()
-                .id_salt("dns_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.results_table(ui));
-        });
+                    );
+                    return;
+                }
+                egui::ScrollArea::both()
+                    .id_salt("dns_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.results_table(ui));
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
@@ -158,13 +163,7 @@ impl DnsTab {
         ui.add_space(10.0);
 
         ui.add_enabled_ui(!running, |ui| {
-            if ui
-                .add_sized(
-                    [ui.available_width(), 32.0],
-                    egui::Button::new("🔍 Resolve"),
-                )
-                .clicked()
-            {
+            if run_button(ui, false, "🔍 Resolve") {
                 self.start(shared);
             }
         });

@@ -76,10 +76,21 @@ pub fn gather() -> NetReport {
             parts.extend(v6);
             format!("{} (MAC {})", parts.join(", "), gw.mac_addr)
         });
-        let dns: Vec<String> = itf.dns_servers.iter().map(|ip| ip.to_string()).collect();
-        for d in &dns {
-            if !dns_servers.contains(d) {
-                dns_servers.push(d.clone());
+        // Windows gives adapters without DNS configuration the placeholder
+        // servers fec0:0:0:ffff::1-3: they never answer, so they are hidden.
+        let dns: Vec<String> = itf
+            .dns_servers
+            .iter()
+            .filter(|ip| crate::dns::is_real_dns_server(ip))
+            .map(|ip| ip.to_string())
+            .collect();
+        // The host's DNS servers are those of the interfaces in use, as for
+        // the "system" resolver of the DNS page.
+        if itf.is_up() && !itf.is_loopback() {
+            for d in &dns {
+                if !dns_servers.contains(d) {
+                    dns_servers.push(d.clone());
+                }
             }
         }
 
@@ -107,7 +118,10 @@ pub fn gather() -> NetReport {
 
     let (domain, mut extra_dns) = domain_and_dns();
     for d in extra_dns.drain(..) {
-        if !dns_servers.contains(&d) {
+        let placeholder = d
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| !crate::dns::is_real_dns_server(&ip));
+        if !placeholder && !dns_servers.contains(&d) {
             dns_servers.push(d);
         }
     }
@@ -532,5 +546,25 @@ Persistent Routes:
         let v6: Vec<_> = routes.iter().filter(|r| r.is_ipv6).collect();
         assert_eq!(v6.len(), 1);
         assert_eq!(v6[0].destination, "::1/128");
+    }
+}
+
+#[cfg(test)]
+mod dns_tests {
+    use super::*;
+
+    /// The real configuration of the machine running the tests: the
+    /// placeholder servers of disconnected Windows adapters must not show.
+    #[test]
+    fn host_dns_servers_exclude_placeholders() {
+        let report = gather();
+        let listed = report
+            .dns_servers
+            .iter()
+            .chain(report.interfaces.iter().flat_map(|i| i.dns.iter()));
+        for server in listed {
+            assert!(!server.starts_with("fec0:0:0:ffff::"), "{server}");
+        }
+        eprintln!("host DNS servers: {:?}", report.dns_servers);
     }
 }

@@ -48,6 +48,9 @@ pub enum Event {
 /// How long the settings must stay unchanged before they are written.
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
 
+/// One navigation entry: page, icon, label.
+type NavItem = (Tab, &'static str, &'static str);
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Ping,
@@ -466,55 +469,87 @@ impl RustyToolsApp {
             || self.net.is_busy()
     }
 
-    /// Logo + one nav row per page.
+    /// Logo, the pages in two groups, then Settings and the version at the
+    /// bottom of the rail.
     fn nav_contents(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add(egui::Image::new(egui::load::SizedTexture::new(
                 self.logo_tex.id(),
-                egui::vec2(30.0, 30.0),
+                egui::vec2(34.0, 34.0),
             )));
-            ui.label(
-                egui::RichText::new("RustyTools")
-                    .family(egui::FontFamily::Name(theme::ZILLA_BOLD.into()))
-                    .size(19.0)
-                    .color(theme::TEXT),
-            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    egui::RichText::new("RustyTools")
+                        .family(egui::FontFamily::Name(theme::ZILLA_BOLD.into()))
+                        .size(19.0)
+                        .color(theme::TEXT),
+                );
+                ui.label(
+                    egui::RichText::new("Network diagnostics")
+                        .size(11.5)
+                        .color(theme::NAV_TEXT),
+                );
+            });
         });
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(20.0);
 
-        let items = [
-            (Tab::Ping, "📡", "Ping"),
-            (Tab::Traceroute, "\u{1F5FA}", "Traceroute"),
-            (Tab::Mtu, "📏", "MTU test"),
-            (Tab::Dns, "🌐", "DNS"),
-            (Tab::Arp, "📇", "ARP"),
-            (Tab::Packet, "📨", "Packet sender"),
-            (Tab::NetConfig, "🖧", "Network config"),
-            (Tab::Settings, "⚙", "Settings"),
+        let groups: [(&str, &[NavItem]); 2] = [
+            (
+                "DIAGNOSTICS",
+                &[
+                    (Tab::Ping, "📡", "Ping"),
+                    (Tab::Traceroute, "\u{1F5FA}", "Traceroute"),
+                    (Tab::Mtu, "📏", "MTU test"),
+                    (Tab::Dns, "🌐", "DNS"),
+                    (Tab::Packet, "📨", "Packet sender"),
+                ],
+            ),
+            (
+                "LOCAL NETWORK",
+                &[
+                    (Tab::Arp, "📇", "ARP"),
+                    (Tab::NetConfig, "🖧", "Network config"),
+                ],
+            ),
         ];
-        for (tab, icon, label) in items {
-            let resp = ui.add_sized(
-                [ui.available_width(), 34.0],
-                egui::SelectableLabel::new(self.tab == tab, format!("{icon}  {label}")),
-            );
-            if resp.clicked() {
-                self.tab = tab;
+        for (title, items) in groups {
+            nav_section(ui, title);
+            for &(tab, icon, label) in items {
+                if nav_item(ui, self.tab == tab, icon, label) {
+                    self.tab = tab;
+                }
             }
+            ui.add_space(14.0);
         }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .size(11.0)
+                        .color(theme::NAV_TEXT.gamma_multiply(0.6)),
+                );
+            });
+            ui.add_space(4.0);
+            if nav_item(ui, self.tab == Tab::Settings, "⚙", "Settings") {
+                self.tab = Tab::Settings;
+            }
+        });
     }
 
-    /// Fixed navigation menu, always expanded (icons + labels).
+    /// Fixed navigation rail on the brand aubergine.
     fn nav_rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("nav_rail")
-            .exact_width(182.0)
+            .exact_width(200.0)
             .resizable(false)
             .frame(
                 egui::Frame::default()
-                    .fill(theme::BG_SURFACE)
-                    .inner_margin(egui::Margin::same(8)),
+                    .fill(theme::NAV_BG)
+                    .inner_margin(egui::Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| self.nav_contents(ui));
     }
@@ -626,8 +661,73 @@ fn seconds_field(ui: &mut egui::Ui, enabled: bool, value: &mut f32, max: f32) ->
 /// The page's main button: `start_label` when idle, Stop while running.
 /// Returns whether it was clicked.
 fn run_button(ui: &mut egui::Ui, running: bool, start_label: &str) -> bool {
-    let label = if running { "⏹ Stop" } else { start_label };
-    ui.add_sized([ui.available_width(), 32.0], egui::Button::new(label))
+    let (label, fill, text) = if running {
+        ("⏹ Stop", theme::DANGER_FILL, theme::TEXT)
+    } else {
+        (start_label, theme::ACCENT, theme::ON_ACCENT)
+    };
+    let button = egui::Button::new(egui::RichText::new(label).color(text).strong()).fill(fill);
+    ui.add_sized([ui.available_width(), 34.0], button).clicked()
+}
+
+/// Small caps title of a group of navigation entries.
+fn nav_section(ui: &mut egui::Ui, title: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(title)
+                .size(10.5)
+                .strong()
+                .color(theme::NAV_TEXT.gamma_multiply(0.6)),
+        );
+    });
+    ui.add_space(2.0);
+}
+
+/// One navigation row: icon and label, highlighted on hover, with an
+/// accent bar on the current page. Returns whether it was clicked.
+fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
+    let size = egui::vec2(ui.available_width(), 34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let fill = if selected {
+            theme::NAV_SELECTED
+        } else if resp.hovered() {
+            theme::NAV_HOVER
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        painter.rect_filled(rect, egui::CornerRadius::same(6), fill);
+        if selected {
+            let bar = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(0.0, 8.0),
+                egui::vec2(3.0, rect.height() - 16.0),
+            );
+            painter.rect_filled(bar, egui::CornerRadius::same(2), theme::ACCENT);
+        }
+        let (icon_color, text_color) = if selected {
+            (theme::ACCENT, theme::TEXT)
+        } else {
+            (theme::NAV_TEXT, theme::NAV_TEXT)
+        };
+        let center = rect.left_center();
+        painter.text(
+            center + egui::vec2(14.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            egui::FontId::proportional(14.5),
+            icon_color,
+        );
+        painter.text(
+            center + egui::vec2(40.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(14.0),
+            text_color,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
 

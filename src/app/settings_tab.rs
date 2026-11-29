@@ -20,36 +20,38 @@ impl SettingsTab {
     /// `busy`: a session is running and keeps its log files open, so
     /// deleting logs must wait for it to end.
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared, busy: bool) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.heading("Settings");
-            ui.add_space(10.0);
-            self.log_folder_ui(ui, shared);
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.heading("Settings");
+                ui.add_space(10.0);
+                self.log_folder_ui(ui, shared);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Danger zone")
-                    .color(theme::DANGER)
-                    .strong(),
-            );
-            self.delete_all_ui(ui, shared, busy);
-            ui.add_space(12.0);
-            self.wipe_ui(ui, ctx, shared, busy);
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Danger zone")
+                        .color(theme::DANGER)
+                        .strong(),
+                );
+                self.delete_all_ui(ui, shared, busy);
+                ui.add_space(12.0);
+                self.wipe_ui(ui, ctx, shared, busy);
 
-            ui.add_space(16.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.weak(format!(
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.weak(format!(
                 "Settings are saved automatically and persist across restarts.\nConfig file: {}",
                 settings::config_path().display()
             ));
-            for msg in [&self.message, &shared.save_error].into_iter().flatten() {
-                ui.add_space(6.0);
-                ui.colored_label(theme::DANGER, msg);
-            }
-        });
+                for msg in [&self.message, &shared.save_error].into_iter().flatten() {
+                    ui.add_space(6.0);
+                    ui.colored_label(theme::DANGER, msg);
+                }
+            });
     }
 
     fn log_folder_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {

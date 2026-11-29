@@ -80,17 +80,20 @@ impl MtuTab {
         let running = self.is_running();
 
         egui::SidePanel::left("mtu_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| self.side_panel(ui, shared, running));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("mtu_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.results(ui, running));
-        });
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("mtu_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.results(ui, running));
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {
@@ -208,52 +211,47 @@ impl MtuTab {
 }
 
 fn result_card(ui: &mut egui::Ui, r: &MtuResult) {
-    egui::Frame::default()
-        .fill(theme::BG_SURFACE)
-        .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
-        .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(14))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                big_value(ui, "Path MTU", r.mtu, r.reached_max);
-                ui.add_space(36.0);
-                big_value(ui, "TCP MSS (IPv4)", r.mss_v4(), r.reached_max);
-            });
-            ui.add_space(6.0);
-            ui.label(mtu::mtu_hint(r.mtu, r.reached_max));
-            ui.add_space(6.0);
-            ui.weak(format!(
-                "Largest ICMP payload: {} bytes + {} bytes of IPv4/ICMP headers. TCP MSS \
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            big_value(ui, "Path MTU", r.mtu, r.reached_max);
+            ui.add_space(36.0);
+            big_value(ui, "TCP MSS (IPv4)", r.mss_v4(), r.reached_max);
+        });
+        ui.add_space(6.0);
+        ui.label(mtu::mtu_hint(r.mtu, r.reached_max));
+        ui.add_space(6.0);
+        ui.weak(format!(
+            "Largest ICMP payload: {} bytes + {} bytes of IPv4/ICMP headers. TCP MSS \
                  = MTU − 40 (IPv4) or {} bytes for IPv6 (MTU − 60) if the IPv6 path has \
                  the same MTU. {} probes sent to {}.",
-                r.payload,
-                mtu::ICMP_OVERHEAD,
-                r.mss_v6(),
-                r.probes,
-                r.ip
-            ));
-            if !r.reached_max {
-                ui.add_space(6.0);
-                ui.weak(format!(
-                    "On the router: WAN MTU {} and TCP MSS clamping to {}.",
-                    r.mtu,
-                    r.mss_v4()
-                ));
-            }
+            r.payload,
+            mtu::ICMP_OVERHEAD,
+            r.mss_v6(),
+            r.probes,
+            r.ip
+        ));
+        if !r.reached_max {
             ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Check by hand:");
-                ui.monospace(mtu::manual_check(r.ip, r.payload));
-                ui.weak("replies;");
-                ui.monospace(mtu::manual_check(r.ip, r.payload + 1));
-                ui.weak(if r.reached_max {
-                    "probes beyond the tested maximum."
-                } else {
-                    "is refused."
-                });
+            ui.weak(format!(
+                "On the router: WAN MTU {} and TCP MSS clamping to {}.",
+                r.mtu,
+                r.mss_v4()
+            ));
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Check by hand:");
+            ui.monospace(mtu::manual_check(r.ip, r.payload));
+            ui.weak("replies;");
+            ui.monospace(mtu::manual_check(r.ip, r.payload + 1));
+            ui.weak(if r.reached_max {
+                "probes beyond the tested maximum."
+            } else {
+                "is refused."
             });
         });
+    });
 }
 
 fn big_value(ui: &mut egui::Ui, label: &str, value: u16, at_least: bool) {
@@ -262,9 +260,9 @@ fn big_value(ui: &mut egui::Ui, label: &str, value: u16, at_least: bool) {
         let prefix = if at_least { "≥ " } else { "" };
         ui.label(
             egui::RichText::new(format!("{prefix}{value} bytes"))
-                .family(egui::FontFamily::Name(theme::ZILLA_BOLD.into()))
+                .family(egui::FontFamily::Name(theme::INTER_SEMIBOLD.into()))
                 .size(30.0)
-                .color(theme::ORANGE),
+                .color(theme::ACCENT),
         );
     });
 }
