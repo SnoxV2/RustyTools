@@ -17,7 +17,7 @@ jobs:
         os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build (Windows x86_64)
         if: runner.os == 'Windows'
@@ -38,7 +38,7 @@ jobs:
             target/x86_64-apple-darwin/release/rustytools
           zip "rustytools-${{ github.ref_name }}-macos-universal.zip" rustytools
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.os }}
           path: rustytools-*.zip
@@ -47,8 +47,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -56,7 +56,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # checkout@v4 fetches the tag as a lightweight ref: re-fetch the
+          # actions/checkout fetches the tag as a lightweight ref: re-fetch the
           # annotated tag so --notes-from-tag can read its message.
           git fetch --force origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
           gh release create "${{ github.ref_name }}" dist/*.zip \
