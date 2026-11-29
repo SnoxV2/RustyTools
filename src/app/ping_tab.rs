@@ -32,12 +32,22 @@ const PALETTE: [egui::Color32; 10] = [
 /// Graph points kept per target (2 hours at the default 1 s interval).
 const MAX_SAMPLES: usize = 7200;
 
+/// One probe outcome on the latency graph.
+#[derive(Clone, Copy)]
+enum Sample {
+    /// Round-trip time in ms.
+    Rtt(f64),
+    Lost,
+    /// Larger than the path MTU with Don't Fragment set.
+    TooBig,
+}
+
 struct PingTargetState {
     target: String,
     ip: Option<IpAddr>,
     stats: Stats,
-    /// (seconds since session start, rtt in ms; None = packet loss)
-    samples: VecDeque<(f64, Option<f64>)>,
+    /// (seconds since session start, outcome)
+    samples: VecDeque<(f64, Sample)>,
 }
 
 impl PingTargetState {
@@ -90,7 +100,7 @@ impl PingTab {
                 state.stats.record_ok(*rtt, *jitter);
                 state
                     .samples
-                    .push_back((x, Some(rtt.as_secs_f64() * 1000.0)));
+                    .push_back((x, Sample::Rtt(rtt.as_secs_f64() * 1000.0)));
                 format!(
                     "[{}] {:<24} seq={:<5} RTT={}{}",
                     ev.timestamp,
@@ -104,7 +114,7 @@ impl PingTab {
             }
             PingStatus::Timeout => {
                 state.stats.record_timeout();
-                state.samples.push_back((x, None));
+                state.samples.push_back((x, Sample::Lost));
                 format!(
                     "[{}] {:<24} seq={:<5} TIMEOUT (packet loss)",
                     ev.timestamp, ev.target, ev.seq
@@ -112,7 +122,7 @@ impl PingTab {
             }
             PingStatus::TooBig => {
                 state.stats.record_too_big();
-                state.samples.push_back((x, None));
+                state.samples.push_back((x, Sample::TooBig));
                 format!(
                     "[{}] {:<24} seq={:<5} TOO BIG (larger than the path MTU, fragmentation needed)",
                     ev.timestamp, ev.target, ev.seq
@@ -315,15 +325,23 @@ impl PingTab {
     }
 
     fn stats_table(&self, ui: &mut egui::Ui) {
+        // Only an MTU test produces "too big" replies: no column otherwise.
+        let show_too_big = self.targets.iter().any(|s| s.stats.too_big > 0);
         egui::Grid::new("ping_stats")
             .striped(true)
             .min_col_width(56.0)
             .spacing(egui::vec2(14.0, 6.0))
             .show(ui, |ui| {
-                for header in [
-                    "Target", "IP", "Sent", "Recv", "Loss", "Last", "Min", "Avg", "Max", "Jitter",
-                    "Status",
-                ] {
+                for header in ["Target", "IP", "Sent", "Recv"] {
+                    ui.strong(header);
+                }
+                if show_too_big {
+                    ui.strong("Too big").on_hover_text(
+                        "Probes refused as larger than the path MTU (Don't Fragment set). \
+                         They are answers, not packet loss.",
+                    );
+                }
+                for header in ["Loss", "Last", "Min", "Avg", "Max", "Jitter", "Status"] {
                     ui.strong(header);
                 }
                 ui.end_row();
@@ -337,6 +355,9 @@ impl PingTab {
                     );
                     ui.label(state.stats.sent.to_string());
                     ui.label(state.stats.received.to_string());
+                    if show_too_big {
+                        ui.colored_label(theme::WARN, state.stats.too_big.to_string());
+                    }
                     let loss = state.stats.loss_pct();
                     ui.colored_label(loss_color(loss), format!("{loss:.1} %"));
                     ui.label(fmt_ms_opt(state.stats.last_rtt));
@@ -350,22 +371,27 @@ impl PingTab {
             });
     }
 
-    /// One colored line per target, broken at each loss, plus red markers.
+    /// One colored line per target, broken at each probe without an RTT;
+    /// red crosses for packet loss, amber diamonds for "too big".
     fn latency_plot(&self, ui: &mut egui::Ui, height: f32) {
         let mut series: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
         let mut losses: Vec<[f64; 2]> = Vec::new();
+        let mut too_big: Vec<[f64; 2]> = Vec::new();
         for state in &self.targets {
             let mut segments: Vec<Vec<[f64; 2]>> = Vec::new();
             let mut current: Vec<[f64; 2]> = Vec::new();
-            for (x, y) in &state.samples {
-                match y {
-                    Some(ms) => current.push([*x, *ms]),
-                    None => {
-                        losses.push([*x, 0.0]);
-                        if !current.is_empty() {
-                            segments.push(std::mem::take(&mut current));
-                        }
+            for &(x, sample) in &state.samples {
+                let markers = match sample {
+                    Sample::Rtt(ms) => {
+                        current.push([x, ms]);
+                        continue;
                     }
+                    Sample::Lost => &mut losses,
+                    Sample::TooBig => &mut too_big,
+                };
+                markers.push([x, 0.0]);
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
                 }
             }
             if !current.is_empty() {
@@ -401,6 +427,15 @@ impl PingTab {
                             .shape(MarkerShape::Cross)
                             .radius(5.0_f32)
                             .name("packet loss"),
+                    );
+                }
+                if !too_big.is_empty() {
+                    plot_ui.points(
+                        Points::new(PlotPoints::from(too_big))
+                            .color(theme::WARN)
+                            .shape(MarkerShape::Diamond)
+                            .radius(4.0_f32)
+                            .name("too big (path MTU)"),
                     );
                 }
             });

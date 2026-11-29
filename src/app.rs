@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -42,6 +42,9 @@ pub enum Event {
     NetConfig(NetReport),
 }
 
+/// How long the settings must stay unchanged before they are written.
+const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
+
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Ping,
@@ -62,7 +65,8 @@ enum Tab {
 struct Shared {
     tx: Sender<Event>,
     config: AppConfig,
-    config_dirty: bool,
+    /// When the settings were last changed and not saved yet.
+    config_changed_at: Option<Instant>,
     save_error: Option<String>,
     ifaces: Vec<IfaceChoice>,
     /// Log subfolder whose deletion awaits confirmation (one at a time).
@@ -71,21 +75,29 @@ struct Shared {
 }
 
 impl Shared {
-    /// Marks the settings as changed; they are written by `save_config`.
+    /// Marks the settings as changed; `save_config` writes them once they
+    /// settle (dragging a value changes it on every frame).
     fn config_changed(&mut self) {
-        self.config_dirty = true;
+        self.config_changed_at = Some(Instant::now());
     }
 
-    fn save_config(&mut self) {
-        if self.config_dirty {
-            self.save_error = self.config.save().err();
-            self.config_dirty = false;
+    /// Writes pending settings changes that are older than `CONFIG_SAVE_DELAY`
+    /// (or all of them with `now`). Returns the time left before a pending
+    /// change is due.
+    fn save_config(&mut self, now: bool) -> Option<Duration> {
+        let changed_at = self.config_changed_at?;
+        let elapsed = changed_at.elapsed();
+        if !now && elapsed < CONFIG_SAVE_DELAY {
+            return Some(CONFIG_SAVE_DELAY - elapsed);
         }
+        self.save_error = self.config.save().err();
+        self.config_changed_at = None;
+        None
     }
 
     /// Drops a pending save (the settings file was just deleted on purpose).
     fn discard_pending_save(&mut self) {
-        self.config_dirty = false;
+        self.config_changed_at = None;
     }
 
     /// Log action buttons added inline to the current row: open the page's
@@ -297,6 +309,9 @@ impl SourceUi {
 struct Stats {
     sent: u64,
     received: u64,
+    /// Probes refused as larger than the path MTU (Don't Fragment set):
+    /// an answer about the path, not packet loss.
+    too_big: u64,
     last_rtt: Option<Duration>,
     min_rtt: Option<Duration>,
     max_rtt: Option<Duration>,
@@ -330,6 +345,7 @@ impl Stats {
 
     fn record_too_big(&mut self) {
         self.sent += 1;
+        self.too_big += 1;
         self.last_status = "TOO BIG".to_string();
     }
 
@@ -344,11 +360,14 @@ impl Stats {
         self.last_status = format!("ERROR: {msg}");
     }
 
+    /// Share of the probes that got no answer at all ("too big" replies are
+    /// answers, so they are not loss).
     fn loss_pct(&self) -> f64 {
         if self.sent == 0 {
             0.0
         } else {
-            (self.sent - self.received) as f64 * 100.0 / self.sent as f64
+            let lost = self.sent - self.received - self.too_big;
+            lost as f64 * 100.0 / self.sent as f64
         }
     }
 
@@ -399,7 +418,7 @@ impl RustyToolsApp {
             shared: Shared {
                 tx,
                 config: AppConfig::load(),
-                config_dirty: false,
+                config_changed_at: None,
                 save_error: None,
                 ifaces: gather_ifaces(),
                 delete_confirm: None,
@@ -506,6 +525,11 @@ impl eframe::App for RustyToolsApp {
         theme::BG_WINDOW.to_normalized_gamma_f32()
     }
 
+    /// A change made just before closing must not be lost to the save delay.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shared.save_config(true);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         self.nav_rail(ctx);
@@ -521,7 +545,10 @@ impl eframe::App for RustyToolsApp {
             Tab::NetConfig => self.net.ui(ctx, shared),
             Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
-        self.shared.save_config();
+        if let Some(due_in) = self.shared.save_config(false) {
+            // Wake up to save even if nothing else happens meanwhile.
+            ctx.request_repaint_after(due_in);
+        }
 
         if busy {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -673,6 +700,18 @@ mod tests {
         stats.record_error("send failed");
         assert_eq!(stats.sent, 1);
         assert_eq!(stats.loss_pct(), 100.0);
+    }
+
+    #[test]
+    fn too_big_is_not_packet_loss() {
+        let mut stats = Stats::default();
+        stats.record_ok(Duration::from_millis(10), None);
+        stats.record_too_big();
+        stats.record_too_big();
+        stats.record_timeout();
+        assert_eq!(stats.sent, 4);
+        assert_eq!(stats.too_big, 2);
+        assert_eq!(stats.loss_pct(), 25.0);
     }
 
     #[test]
