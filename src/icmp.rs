@@ -355,14 +355,14 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let started = Instant::now();
+        // No timing assertion: a router may answer "unreachable" at once,
+        // which is reported as loss (Timeout) before the deadline.
         match pinger.ping(7, Duration::from_secs(2)) {
             Ok(_) => panic!("got a reply from TEST-NET-1: reply matching is broken"),
             Err(PingError::Timeout) => {}
             Err(PingError::TooBig) => panic!("a default-size probe cannot be too big"),
             Err(PingError::Other(e)) => panic!("unexpected fatal error: {e}"),
         }
-        assert!(started.elapsed() >= Duration::from_millis(500));
     }
 
     #[test]
