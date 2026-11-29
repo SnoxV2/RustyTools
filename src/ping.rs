@@ -24,7 +24,7 @@ pub enum PingStatus {
 
 /// Shape of the echo requests: payload size (like `ping -l` / `ping -s`) and
 /// the Don't Fragment flag, which together test the path MTU.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct EchoOptions {
     pub size: u16,
     pub dont_fragment: bool,
@@ -263,6 +263,15 @@ impl Backend {
         self
     }
 
+    /// Changes the probe shape between two pings (MTU search). The cached
+    /// socket is built for one payload size, so it is rebuilt on change.
+    pub(crate) fn set_echo(&mut self, echo: EchoOptions) {
+        if self.echo != echo {
+            self.echo = echo;
+            self.pinger = None;
+        }
+    }
+
     pub(crate) fn ping(
         &mut self,
         ip: IpAddr,
@@ -313,6 +322,11 @@ impl Backend {
     pub(crate) fn with_echo(mut self, echo: EchoOptions) -> Self {
         self.echo = echo;
         self
+    }
+
+    /// Changes the probe shape between two pings (MTU search).
+    pub(crate) fn set_echo(&mut self, echo: EchoOptions) {
+        self.echo = echo;
     }
 
     pub(crate) fn ping(

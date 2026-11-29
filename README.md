@@ -58,7 +58,27 @@ and the loss % does not count them.
 - Path discovery uses the system tool: `tracert` (Windows), `traceroute`
   (macOS/Linux), with a `tracepath` fallback on Linux
 
-### Advanced source selection (Ping, Traceroute, DNS)
+### 📏 MTU test
+- Finds the **path MTU** toward a target beyond the internet exit (1.1.1.1
+  by default) and the **TCP MSS** that follows (MTU − 40 for IPv4, MTU − 60
+  for IPv6), e.g. to set a router's WAN MTU and MSS clamping
+- Pings with the Don't Fragment flag and a **binary search** on the size
+  (about 12 probes for a 1500-byte maximum); one byte above a passing
+  maximum tells "exactly 1500" from "at least" (jumbo frames, up to 9000)
+- A size is too big when it is refused (local interface, or a router's
+  "fragmentation needed") or when **every attempt** goes unanswered (a path
+  that silently drops big packets); several attempts per size keep an
+  ordinary loss from being taken for "too big"
+- Names the usual cause of the result (PPPoE 1492, GRE 1476, IP-in-IP 1480,
+  WireGuard 1420, VPN/IPsec overhead…) and gives the system `ping` command
+  to check it by hand
+- IPv4 targets (Don't Fragment is an IPv4 flag); source interface/IP
+  selectable in **Advanced**
+- Every probe logged to `logs/mtu/mtu_<date>_<target>.csv`
+  (`timestamp;target;ip;payload;packet_size;attempt;result;rtt_ms`, plus a
+  `# result:` summary line)
+
+### Advanced source selection (Ping, Traceroute, DNS, MTU test)
 Each of these tabs has an **Advanced** section to pick the probe source —
 default behavior (system routing) is unchanged unless you opt in:
 - **Source interface**: choose among the detected interfaces (refreshable
@@ -115,7 +135,7 @@ default behavior (system routing) is unchanged unless you opt in:
 - Log folder, selected with the native folder picker
 - Settings (log folder, intervals, timeouts, hop limit, …) are saved
   automatically in the platform config directory and persist across restarts
-- The `ping/`, `traceroute/`, `dns/`, `arp/`, `packet/` and `netconfig/`
+- The `ping/`, `traceroute/`, `mtu/`, `dns/`, `arp/`, `packet/` and `netconfig/`
   subfolders are created automatically inside the log folder
 - Every feature page has a **Delete log files** button (with confirmation)
   that empties its own log subfolder, plus a **Clear results** button for
@@ -162,7 +182,7 @@ If neither mode is available, the error is shown in the UI with the fix.
 ## Logs
 
 All files are written under the log folder configured in Settings
-(`Documents/RustyTools/logs` by default), in the `ping/`, `traceroute/`,
+(`Documents/RustyTools/logs` by default), in the `ping/`, `traceroute/`, `mtu/`,
 `dns/`, `arp/`, `packet/` and `netconfig/` subfolders. Every line is timestamped with
 millisecond precision.
 

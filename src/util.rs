@@ -145,13 +145,14 @@ pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
 }
 
 /// The log files each feature writes: (subfolder, file name prefixes).
-const LOG_FILES: [(&str, &[&str]); 6] = [
+const LOG_FILES: [(&str, &[&str]); 7] = [
     ("ping", &["ping_"]),
     ("traceroute", &["discovery_", "mtr_"]),
     ("dns", &["dns_"]),
     ("arp", &["arp_"]),
     ("netconfig", &["netconfig_"]),
     ("packet", &["packet_"]),
+    ("mtu", &["mtu_"]),
 ];
 
 /// Whether `name` is a log file we write in the `sub` log subfolder. The log

@@ -17,6 +17,7 @@ use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
 mod dns_tab;
+mod mtu_tab;
 mod netconfig_tab;
 mod packet_tab;
 mod ping_tab;
@@ -25,6 +26,7 @@ mod trace_tab;
 
 use arp_tab::ArpTab;
 use dns_tab::DnsTab;
+use mtu_tab::MtuTab;
 use netconfig_tab::NetTab;
 use packet_tab::PacketTab;
 use ping_tab::PingTab;
@@ -34,6 +36,7 @@ use trace_tab::TraceTab;
 pub enum Event {
     Ping(ping::PingEvent),
     Trace(traceroute::TraceEvent),
+    Mtu(crate::mtu::MtuEvent),
     Dns(DnsEvent),
     Arp(ArpEvent),
     /// One result line of the packet sender.
@@ -49,6 +52,7 @@ const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
 enum Tab {
     Ping,
     Traceroute,
+    Mtu,
     Dns,
     Arp,
     Packet,
@@ -390,6 +394,7 @@ pub struct RustyToolsApp {
     shared: Shared,
     ping: PingTab,
     trace: TraceTab,
+    mtu: MtuTab,
     dns: DnsTab,
     arp: ArpTab,
     packet: PacketTab,
@@ -426,6 +431,7 @@ impl RustyToolsApp {
             },
             ping: PingTab::default(),
             trace: TraceTab::default(),
+            mtu: MtuTab::default(),
             dns: DnsTab::default(),
             arp: ArpTab::default(),
             packet: PacketTab::default(),
@@ -440,6 +446,7 @@ impl RustyToolsApp {
             match event {
                 Event::Ping(ev) => self.ping.on_event(ev),
                 Event::Trace(ev) => self.trace.on_event(ev),
+                Event::Mtu(ev) => self.mtu.on_event(ev),
                 Event::Dns(ev) => self.dns.on_event(ev),
                 Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),
@@ -452,6 +459,7 @@ impl RustyToolsApp {
     fn busy(&self) -> bool {
         self.ping.is_running()
             || self.trace.is_running()
+            || self.mtu.is_running()
             || self.dns.is_busy()
             || self.arp.is_busy()
             || self.packet.is_running()
@@ -480,6 +488,7 @@ impl RustyToolsApp {
         let items = [
             (Tab::Ping, "📡", "Ping"),
             (Tab::Traceroute, "\u{1F5FA}", "Traceroute"),
+            (Tab::Mtu, "📏", "MTU test"),
             (Tab::Dns, "🌐", "DNS"),
             (Tab::Arp, "📇", "ARP"),
             (Tab::Packet, "📨", "Packet sender"),
@@ -539,6 +548,7 @@ impl eframe::App for RustyToolsApp {
         match self.tab {
             Tab::Ping => self.ping.ui(ctx, shared),
             Tab::Traceroute => self.trace.ui(ctx, shared),
+            Tab::Mtu => self.mtu.ui(ctx, shared),
             Tab::Dns => self.dns.ui(ctx, shared),
             Tab::Arp => self.arp.ui(ctx, shared),
             Tab::Packet => self.packet.ui(ctx, shared),

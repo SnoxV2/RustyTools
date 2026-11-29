@@ -95,6 +95,7 @@ impl SettingsTab {
                 ("dns", "🌐 DNS"),
                 ("arp", "📇 ARP"),
                 ("packet", "📨 Packet sender"),
+                ("mtu", "📏 MTU test"),
                 ("netconfig", "🖧 Network config"),
             ] {
                 if ui.button(label).clicked() {
