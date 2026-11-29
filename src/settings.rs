@@ -38,7 +38,9 @@ impl Default for AppConfig {
             trace_timeout_s: 1.0,
             trace_resolve_names: false,
             dns_use_system: true,
-            dns_custom_servers: "8.8.8.8\n1.1.1.1".to_string(),
+            // One public resolver to compare with the system DNS (which
+            // often already is 1.1.1.1 or the router).
+            dns_custom_servers: "8.8.8.8".to_string(),
             dns_record_type: "A".to_string(),
             mtu_target: "1.1.1.1".to_string(),
             mtu_max: 1500,
