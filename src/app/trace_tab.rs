@@ -1,5 +1,7 @@
 //! Traceroute page: MTR-style live per-hop statistics.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use eframe::egui;
@@ -9,10 +11,11 @@ use super::{
     seconds_field, Shared, SourceUi, Stats,
 };
 use crate::theme;
-use crate::traceroute::{self, HopInfo, ProbeStatus, TraceParams, TraceSession};
+use crate::traceroute::{self, HopInfo, ProbeStatus, TraceEvent, TraceParams, TraceSession};
 
-struct HopRow {
-    info: HopInfo,
+/// Statistics of one hop address.
+#[derive(Default)]
+struct HopStats {
     stats: Stats,
     prev_rtt: Option<Duration>,
 }
@@ -20,7 +23,12 @@ struct HopRow {
 struct TraceTargetState {
     target: String,
     status: String,
-    hops: Vec<HopRow>,
+    /// The current path.
+    hops: Vec<HopInfo>,
+    /// Per address, so the history survives a re-discovery that renumbers
+    /// the hops.
+    stats: HashMap<IpAddr, HopStats>,
+    hostnames: HashMap<IpAddr, String>,
 }
 
 impl TraceTargetState {
@@ -29,6 +37,8 @@ impl TraceTargetState {
             target: target.to_string(),
             status: status.to_string(),
             hops: Vec::new(),
+            stats: HashMap::new(),
+            hostnames: HashMap::new(),
         }
     }
 }
@@ -47,52 +57,35 @@ impl TraceTab {
         self.session.as_ref().is_some_and(|s| s.is_running())
     }
 
-    pub(super) fn on_event(&mut self, ev: traceroute::TraceEvent) {
+    pub(super) fn on_event(&mut self, ev: TraceEvent) {
         let target_name = match &ev {
-            traceroute::TraceEvent::Status { target, .. }
-            | traceroute::TraceEvent::Hops { target, .. }
-            | traceroute::TraceEvent::Sample { target, .. } => target.clone(),
+            TraceEvent::Status { target, .. }
+            | TraceEvent::Hops { target, .. }
+            | TraceEvent::Hostname { target, .. }
+            | TraceEvent::Sample { target, .. } => target,
         };
-        let index = match self.targets.iter().position(|s| s.target == target_name) {
-            Some(i) => i,
-            None => {
-                self.targets.push(TraceTargetState::new(&target_name, ""));
-                self.targets.len() - 1
-            }
+        // Every target of the session is listed by start(); an event for an
+        // unknown one comes from a finished session (results cleared).
+        let Some(state) = self.targets.iter_mut().find(|s| &s.target == target_name) else {
+            return;
         };
-        let state = &mut self.targets[index];
 
         match ev {
-            traceroute::TraceEvent::Status { message, .. } => state.status = message,
-            traceroute::TraceEvent::Hops { hops, .. } => {
-                let old = std::mem::take(&mut state.hops);
-                state.hops = hops
-                    .into_iter()
-                    .map(|info| {
-                        let recycled = old
-                            .iter()
-                            .find(|r| r.info.hop == info.hop && r.info.ip == info.ip)
-                            .map(|r| (r.stats.clone(), r.prev_rtt));
-                        let (stats, prev_rtt) = recycled.unwrap_or_default();
-                        HopRow {
-                            info,
-                            stats,
-                            prev_rtt,
-                        }
-                    })
-                    .collect();
+            TraceEvent::Status { message, .. } => state.status = message,
+            TraceEvent::Hops { hops, .. } => state.hops = hops,
+            TraceEvent::Hostname { ip, name, .. } => {
+                state.hostnames.insert(ip, name);
             }
-            traceroute::TraceEvent::Sample { hop, status, .. } => {
-                if let Some(row) = state.hops.iter_mut().find(|r| r.info.hop == hop) {
-                    match status {
-                        ProbeStatus::Ok { rtt } => {
-                            let jitter = row.prev_rtt.map(|p| rtt.abs_diff(p));
-                            row.prev_rtt = Some(rtt);
-                            row.stats.record_ok(rtt, jitter);
-                        }
-                        ProbeStatus::Timeout => row.stats.record_timeout(),
-                        ProbeStatus::Error(msg) => row.stats.record_error(&msg),
+            TraceEvent::Sample { ip, status, .. } => {
+                let hop = state.stats.entry(ip).or_default();
+                match status {
+                    ProbeStatus::Ok { rtt } => {
+                        let jitter = hop.prev_rtt.map(|p| rtt.abs_diff(p));
+                        hop.prev_rtt = Some(rtt);
+                        hop.stats.record_ok(rtt, jitter);
                     }
+                    ProbeStatus::Timeout => hop.stats.record_timeout(),
+                    ProbeStatus::Error(msg) => hop.stats.record_error(&msg),
                 }
             }
         }
@@ -254,13 +247,23 @@ fn target_table(ui: &mut egui::Ui, state: &TraceTargetState, running: bool) {
                 ui.strong(header);
             }
             ui.end_row();
-            let losses: Vec<Option<f64>> = state
+            let stats: Vec<Option<&Stats>> = state
                 .hops
                 .iter()
-                .map(|r| (r.info.ip.is_some() && r.stats.sent > 0).then(|| r.stats.loss_pct()))
+                .map(|info| {
+                    info.ip
+                        .and_then(|ip| state.stats.get(&ip))
+                        .map(|h| &h.stats)
+                })
                 .collect();
-            for (row, carried) in state.hops.iter().zip(carried_loss(&losses)) {
-                hop_row(ui, row, carried);
+            let losses: Vec<Option<f64>> = stats
+                .iter()
+                .map(|s| s.filter(|s| s.sent > 0).map(Stats::loss_pct))
+                .collect();
+            let rows = state.hops.iter().zip(stats).zip(carried_loss(&losses));
+            for ((info, stats), carried) in rows {
+                let hostname = info.ip.and_then(|ip| state.hostnames.get(&ip));
+                hop_row(ui, info, hostname, stats, carried);
                 ui.end_row();
             }
         });
@@ -268,25 +271,34 @@ fn target_table(ui: &mut egui::Ui, state: &TraceTargetState, running: bool) {
     ui.separator();
 }
 
-fn hop_row(ui: &mut egui::Ui, row: &HopRow, carried: Option<f64>) {
-    ui.label(row.info.hop.to_string());
-    let host = match (&row.info.ip, &row.info.hostname) {
+fn hop_row(
+    ui: &mut egui::Ui,
+    info: &HopInfo,
+    hostname: Option<&String>,
+    stats: Option<&Stats>,
+    carried: Option<f64>,
+) {
+    ui.label(info.hop.to_string());
+    let host = match (info.ip, hostname) {
         (Some(ip), Some(name)) => format!("{name} ({ip})"),
         (Some(ip), None) => ip.to_string(),
         (None, _) => "*".to_string(),
     };
-    if row.info.is_destination {
+    if info.is_destination {
         ui.strong(format!("{host}  ⏵ destination"));
     } else {
         ui.label(host);
     }
-    if row.info.ip.is_none() {
+    if info.ip.is_none() {
         for _ in 0..7 {
             ui.label("—");
         }
         return;
     }
-    let loss = row.stats.loss_pct();
+    // A hop that was just discovered has no probe result yet.
+    let empty = Stats::default();
+    let stats = stats.unwrap_or(&empty);
+    let loss = stats.loss_pct();
     match carried {
         // Loss that does not reach the next hops: the router limits its
         // ICMP replies.
@@ -302,12 +314,12 @@ fn hop_row(ui: &mut egui::Ui, row: &HopRow, carried: Option<f64>) {
             ui.colored_label(loss_color(loss), format!("{loss:.1} %"));
         }
     }
-    ui.label(row.stats.sent.to_string());
-    ui.label(fmt_ms_opt(row.stats.last_rtt));
-    ui.label(fmt_ms_opt(row.stats.avg_rtt()));
-    ui.label(fmt_ms_opt(row.stats.min_rtt));
-    ui.label(fmt_ms_opt(row.stats.max_rtt));
-    ui.label(fmt_ms_opt(row.stats.avg_jitter()));
+    ui.label(stats.sent.to_string());
+    ui.label(fmt_ms_opt(stats.last_rtt));
+    ui.label(fmt_ms_opt(stats.avg_rtt()));
+    ui.label(fmt_ms_opt(stats.min_rtt));
+    ui.label(fmt_ms_opt(stats.max_rtt));
+    ui.label(fmt_ms_opt(stats.avg_jitter()));
 }
 
 /// For each hop, the loss that carries on to every later hop (the minimum

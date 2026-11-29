@@ -33,14 +33,21 @@ application (egui), cross-platform: **Windows, macOS, Linux**.
   is set and the packet exceeds the path MTU, or `ERROR: …`)
 
 Jitter is the variation between two consecutive RTTs; the table shows the
-session average.
+session average. `TOO_BIG` replies are answers about the path, not packet
+loss: they get their own **Too big** column and amber markers on the graph,
+and the loss % does not count them.
 
 ### 🛣 Traceroute (MTR-style)
-- **WinMTR / PingPlotter-style live view**: the path is discovered once with
-  the system traceroute, then every responding hop is probed continuously —
-  each hop row shows loss %, sent, last/avg/best/worst latency and jitter
+- **WinMTR / PingPlotter-style live view**: the path is discovered with the
+  system traceroute and every responding hop is probed continuously — each
+  hop row shows loss %, sent, last/avg/best/worst latency and jitter
+- Probing starts right away: the destination from the first second, each
+  hop as soon as discovery reports it (no waiting for a slow discovery)
+- The path is **re-checked every 60 s**: after a route change the table
+  shows the new hops and probes them; statistics are kept per address
 - Configurable hop limit (max hops), probe interval and probe timeout
-- Optional reverse DNS on hops
+- Optional reverse DNS on hops (resolved in the background, without
+  delaying the probes)
 - **ICMP rate limiting detection**: many routers limit the ICMP replies they
   send, which shows as loss on that hop only. Loss that does not carry on to
   the following hops is greyed out and marked "rate-limited?"; real loss shows
@@ -120,7 +127,13 @@ default behavior (system routing) is unchanged unless you opt in:
 
 ## Building
 
-Requires [Rust](https://rustup.rs) (2021 edition).
+Requires [Rust](https://rustup.rs) 1.88 or later. On Windows, the MSVC
+toolchain also needs the Visual Studio Build Tools ("Desktop development
+with C++").
+
+Checks run by the CI: `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings` and `cargo test`. A live traceroute test needs network access and
+is skipped by default: `cargo test -- --ignored --nocapture live_trace`.
 
 ```bash
 cargo build --release
