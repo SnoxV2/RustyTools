@@ -198,6 +198,10 @@ All files are written under the log folder configured in Settings
 `dns/`, `arp/`, `packet/` and `netconfig/` subfolders. Every line is timestamped with
 millisecond precision.
 
+## License
+
+RustyTools is released under the [MIT License](LICENSE).
+
 ## Credits
 
 Bundled font: [Zilla Slab](https://github.com/googlefonts/zilla-slab) by
