@@ -117,14 +117,17 @@ impl ArpTab {
             self.subnets_loaded = true;
         }
         egui::SidePanel::left("arp_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(false)
-            .exact_width(280.0)
+            .exact_width(310.0)
             .show(ctx, |ui| {
-                ui.set_max_width(256.0);
+                ui.set_max_width(282.0);
                 self.side_panel(ui, shared);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| self.device_table(ui, shared));
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| self.device_table(ui, shared));
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {

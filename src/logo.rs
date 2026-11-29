@@ -1,12 +1,12 @@
 //! The RustyTools logo, rendered to an RGBA buffer with anti-aliasing so the
 //! exact same mark serves as both the window/dock icon and the in-app header
-//! texture: an orange rounded tile, two faint "signal" rings, and a Zilla
+//! texture: a gold rounded tile, two faint "signal" rings, and a Zilla
 //! Slab "R". No external asset pipeline — the glyph is rasterized from the
 //! bundled Bold font with ab_glyph, everything else is drawn with SDFs.
 
 use ab_glyph::{Font, FontRef, PxScale};
 
-use crate::theme::{LOGO_INK, ORANGE};
+use crate::theme::{ACCENT, LOGO_INK};
 
 const FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/ZillaSlab-Bold.ttf");
 
@@ -15,7 +15,7 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
     let s = size as f32;
     let mut buf = vec![0u8; (size * size * 4) as usize];
 
-    let orange = [ORANGE.r(), ORANGE.g(), ORANGE.b()];
+    let tile = [ACCENT.r(), ACCENT.g(), ACCENT.b()];
     let ink = [LOGO_INK.r(), LOGO_INK.g(), LOGO_INK.b()];
 
     // Rounded tile, slight margin so the dock icon isn't edge-to-edge.
@@ -43,7 +43,7 @@ pub fn render_rgba(size: u32) -> Vec<u8> {
             if tile_cov <= 0.0 {
                 continue;
             }
-            blend(&mut buf, size, x, y, orange, tile_cov);
+            blend(&mut buf, size, x, y, tile, tile_cov);
 
             let dist_c = ((px - center).powi(2) + (py - center).powi(2)).sqrt();
             for r in rings {

@@ -130,29 +130,32 @@ impl TraceTab {
         }
 
         egui::SidePanel::left("trace_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| self.side_panel(ui, shared, running));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            if self.targets.is_empty() {
-                ui.label(
-                    "Start a trace to see the path to each target with live per-hop \
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                if self.targets.is_empty() {
+                    ui.label(
+                        "Start a trace to see the path to each target with live per-hop \
                      loss and latency statistics (WinMTR / PingPlotter style).",
-                );
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("trace_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for state in &self.targets {
-                        target_table(ui, state, running);
-                    }
-                });
-        });
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("trace_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for state in &self.targets {
+                            target_table(ui, state, running);
+                        }
+                    });
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {

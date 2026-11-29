@@ -64,21 +64,24 @@ impl NetTab {
         }
 
         egui::SidePanel::left("net_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(false)
-            .exact_width(270.0)
+            .exact_width(300.0)
             .show(ctx, |ui| {
-                ui.set_max_width(246.0);
+                ui.set_max_width(272.0);
                 self.side_panel(ui, shared);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            let Some(report) = &self.report else { return };
-            egui::ScrollArea::vertical()
-                .id_salt("net_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| report_ui(ui, report));
-        });
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                let Some(report) = &self.report else { return };
+                egui::ScrollArea::both()
+                    .id_salt("net_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| report_ui(ui, report));
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
@@ -211,7 +214,7 @@ fn report_ui(ui: &mut egui::Ui, report: &NetReport) {
 fn iface_ui(ui: &mut egui::Ui, itf: &IfaceInfo) {
     let dot = if itf.is_up { theme::OK } else { theme::DANGER };
     let name_color = if itf.is_default {
-        theme::ORANGE
+        theme::ACCENT
     } else if !itf.is_up {
         theme::TEXT_MUTED
     } else {
@@ -227,7 +230,7 @@ fn iface_ui(ui: &mut egui::Ui, itf: &IfaceInfo) {
             let title = itf.friendly_name.as_deref().unwrap_or(&itf.name);
             ui.label(egui::RichText::new(title).color(name_color).size(15.0));
             if itf.is_default {
-                ui.colored_label(theme::ORANGE, "default route");
+                ui.colored_label(theme::ACCENT, "default route");
             }
         })
         .body(|ui| {

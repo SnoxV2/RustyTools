@@ -204,6 +204,9 @@ RustyTools is released under the [MIT License](LICENSE).
 
 ## Credits
 
-Bundled font: [Zilla Slab](https://github.com/googlefonts/zilla-slab) by
-Typotheque / The Mozilla Foundation, licensed under the SIL Open Font License
-1.1 (`assets/fonts/`).
+Bundled fonts (`assets/fonts/`), both licensed under the SIL Open Font
+License 1.1:
+- [Inter](https://github.com/rsms/inter) by The Inter Project Authors, for
+  the interface (Latin subset, `Inter-LICENSE.txt`)
+- [Zilla Slab](https://github.com/googlefonts/zilla-slab) by Typotheque / The
+  Mozilla Foundation, for the logo and wordmark

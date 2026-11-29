@@ -78,35 +78,41 @@ impl PacketTab {
         let running = self.is_running();
 
         egui::SidePanel::left("packet_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| self.side_panel(ui, shared, running));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            if self.log.is_empty() {
-                ui.label(
-                    "Send UDP datagrams or open TCP connections to a destination, from the \
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                if self.log.is_empty() {
+                    ui.label(
+                        "Send UDP datagrams or open TCP connections to a destination, from the \
                      source interface or IP of your choice, and see what comes back.",
-                );
-                return;
-            }
-            let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-            egui::ScrollArea::both()
-                .id_salt("packet_scroll")
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show_rows(ui, row_height, self.log.len(), |ui, rows| {
-                    for line in self.log.range(rows) {
-                        if line.contains("ERROR:") {
-                            ui.colored_label(theme::DANGER, egui::RichText::new(line).monospace());
-                        } else {
-                            ui.monospace(line);
+                    );
+                    return;
+                }
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                egui::ScrollArea::both()
+                    .id_salt("packet_scroll")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_height, self.log.len(), |ui, rows| {
+                        for line in self.log.range(rows) {
+                            if line.contains("ERROR:") {
+                                ui.colored_label(
+                                    theme::DANGER,
+                                    egui::RichText::new(line).monospace(),
+                                );
+                            } else {
+                                ui.monospace(line);
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {

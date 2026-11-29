@@ -186,17 +186,20 @@ impl PingTab {
         }
 
         egui::SidePanel::left("ping_side")
+            .frame(crate::theme::side_panel_frame())
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
             .show(ctx, |ui| self.side_panel(ui, shared, running));
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("ping_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| self.results(ui, ctx));
-        });
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ping_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.results(ui, ctx));
+            });
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {
