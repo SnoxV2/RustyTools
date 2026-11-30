@@ -198,12 +198,26 @@ pub(super) fn run_test(
     if reverse {
         return Ok(bytes.iter().sum());
     }
+    server_received(&server, streams, bytes.iter().sum())
+}
+
+/// The upload's byte count from the server's results: one entry per stream,
+/// a total above 0, capped at what the client sent.
+fn server_received(
+    server: &serde_json::Value,
+    streams: usize,
+    sent: u64,
+) -> Result<u64, IperfError> {
     let received: Option<f64> = server["streams"]
         .as_array()
-        .and_then(|streams| streams.iter().map(|s| s["bytes"].as_f64()).sum());
-    received
-        .map(|b| b as u64)
-        .ok_or_else(|| IperfError::Failed("no byte count in the server's results".into()))
+        .filter(|list| list.len() == streams)
+        .and_then(|list| list.iter().map(|s| s["bytes"].as_f64()).sum());
+    match received {
+        Some(b) if b >= 1.0 => Ok((b as u64).min(sent)),
+        _ => Err(IperfError::Failed(
+            "no byte count in the server's results".into(),
+        )),
+    }
 }
 
 /// TCP connect durations to `addr`; failed connects are left out. Each
@@ -685,6 +699,21 @@ mod tests {
         assert!(counter > 0);
         assert!(n > 0 && n <= counter);
         assert_eq!(n, fake_server::bytes_read(addr));
+    }
+
+    #[test]
+    fn server_upload_counts_are_checked() {
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let two = json(r#"{"streams":[{"bytes":100},{"bytes":50}]}"#);
+        assert!(matches!(server_received(&two, 2, 1000), Ok(150)));
+        // Never more than the client sent.
+        assert!(matches!(server_received(&two, 2, 120), Ok(120)));
+        // One entry per stream, and some bytes.
+        assert!(server_received(&two, 3, 1000).is_err());
+        assert!(server_received(&json(r#"{"streams":[]}"#), 0, 1000).is_err());
+        let zero = json(r#"{"streams":[{"bytes":0}]}"#);
+        assert!(server_received(&zero, 1, 1000).is_err());
+        assert!(server_received(&json("{}"), 1, 1000).is_err());
     }
 
     #[test]

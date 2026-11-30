@@ -9,13 +9,21 @@ pub(super) const SERVER: &str = "speed.cloudflare.com";
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
-const DOWN_BYTES: u64 = 25_000_000;
-const UP_BYTES: u64 = 10_000_000;
+/// Request sizes: large, since a transfer ends at the deadline anyway, and
+/// every new request costs a round trip (and counts toward rate limiting).
+const DOWN_BYTES: u64 = 100_000_000;
+const UP_BYTES: u64 = 50_000_000;
+/// Latency: fewer good samples than this is a failure.
+const MIN_SAMPLES: usize = 5;
 
 /// No overall or body timeout: a big transfer on a slow line runs until the
 /// deadline. A stalled connection is caught by the per-read/write timeouts.
+/// The pool keeps a connection per stream (up to 16), so each new request
+/// reuses its warm TCP+TLS connection.
 pub(super) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .max_idle_connections(16)
+        .max_idle_connections_per_host(16)
         .timeout_connect(Some(TIMEOUT))
         .timeout_recv_response(Some(TIMEOUT))
         .timeout_per_read(Some(TIMEOUT))
@@ -56,8 +64,10 @@ fn describe(e: &ureq::Error) -> String {
     }
 }
 
-/// `n` round trips, each net of the time Cloudflare reports spending on the
-/// request. A first request opens the connection (TLS) and is not counted.
+/// Up to `n` round trips, each net of the time Cloudflare reports spending on
+/// the request. A first request opens the connection (TLS) and is not
+/// counted; its failure ends the test. Later failed requests are left out,
+/// unless fewer than `MIN_SAMPLES` succeed.
 pub(super) fn latency_samples(
     agent: &ureq::Agent,
     n: usize,
@@ -79,14 +89,36 @@ pub(super) fn latency_samples(
         Ok::<_, String>(elapsed.saturating_sub(server))
     };
     get()?;
+    collect_samples(n, stop, get)
+}
+
+/// Up to `n` calls of `get`, keeping the successes; an error (the last one)
+/// as soon as `MIN_SAMPLES` successes can no longer be reached.
+fn collect_samples(
+    n: usize,
+    stop: &AtomicBool,
+    mut get: impl FnMut() -> Result<Duration, String>,
+) -> Result<Vec<Duration>, String> {
+    let need = MIN_SAMPLES.min(n);
     let mut samples = Vec::with_capacity(n);
-    while samples.len() < n && !stop.load(Ordering::Relaxed) {
-        samples.push(get()?);
+    let mut failures = 0;
+    let mut last_error = None;
+    while samples.len() + failures < n && n - failures >= need && !stop.load(Ordering::Relaxed) {
+        match get() {
+            Ok(s) => samples.push(s),
+            Err(e) => {
+                failures += 1;
+                last_error = Some(e);
+            }
+        }
+    }
+    if samples.len() < need {
+        return Err(last_error.unwrap_or_else(|| "too few replies".to_string()));
     }
     Ok(samples)
 }
 
-/// Repeated 25 MB downloads until the deadline or `stop`.
+/// Repeated 100 MB downloads until the deadline or `stop`.
 pub(super) fn download(
     agent: &ureq::Agent,
     deadline: Instant,
@@ -141,7 +173,7 @@ impl Read for CountingBody<'_> {
     }
 }
 
-/// Repeated 10 MB uploads until the deadline or `stop`.
+/// Repeated 50 MB uploads until the deadline or `stop`.
 pub(super) fn upload(
     agent: &ureq::Agent,
     deadline: Instant,
@@ -159,11 +191,13 @@ pub(super) fn upload(
         let sent = agent
             .post(&url)
             .send(ureq::SendBody::from_reader(&mut body));
-        if let Err(e) = sent {
-            if ended(deadline, stop) {
-                return Ok(());
+        match sent {
+            // Read the reply to the end so the connection goes back to the pool.
+            Ok(resp) => {
+                let _ = io::copy(&mut resp.into_body().into_reader(), &mut io::sink());
             }
-            return Err(describe(&e));
+            Err(_) if ended(deadline, stop) => return Ok(()),
+            Err(e) => return Err(describe(&e)),
         }
     }
     Ok(())
@@ -185,6 +219,38 @@ mod tests {
             Some(Duration::from_millis(3))
         );
         assert_eq!(parse_server_timing("nothing"), None);
+    }
+
+    #[test]
+    fn failed_latency_requests_are_left_out_unless_too_many() {
+        let stop = AtomicBool::new(false);
+        let ms = Duration::from_millis;
+        // One failure in 20: 19 samples.
+        let mut i = 0;
+        let r = collect_samples(20, &stop, || {
+            i += 1;
+            if i == 3 {
+                Err("reset".into())
+            } else {
+                Ok(ms(10))
+            }
+        });
+        assert_eq!(r.unwrap().len(), 19);
+        // 16 failures in 20: 5 can no longer succeed, so it stops early.
+        let mut calls = 0;
+        let r = collect_samples(20, &stop, || {
+            calls += 1;
+            if calls <= 16 {
+                Err("down".into())
+            } else {
+                Ok(ms(10))
+            }
+        });
+        assert_eq!(r.unwrap_err(), "down");
+        assert_eq!(calls, 16);
+        // Stopped before enough samples: an error.
+        stop.store(true, Ordering::Relaxed);
+        assert!(collect_samples(20, &stop, || Ok(ms(10))).is_err());
     }
 
     #[test]

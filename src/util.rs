@@ -145,7 +145,7 @@ pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
 }
 
 /// The log files each feature writes: (subfolder, file name prefixes).
-const LOG_FILES: [(&str, &[&str]); 7] = [
+const LOG_FILES: [(&str, &[&str]); 8] = [
     ("ping", &["ping_"]),
     ("traceroute", &["discovery_", "mtr_"]),
     ("dns", &["dns_"]),
@@ -153,6 +153,7 @@ const LOG_FILES: [(&str, &[&str]); 7] = [
     ("netconfig", &["netconfig_"]),
     ("packet", &["packet_"]),
     ("mtu", &["mtu_"]),
+    ("speedtest", &["speedtest_"]),
 ];
 
 /// Whether `name` is a log file we write in the `sub` log subfolder. The log
@@ -284,6 +285,43 @@ mod tests {
         assert!(base.join("dns").join("zones.txt").exists());
         assert!(base.join("dns").join("ping_x.csv").exists());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn speedtest_logs_are_deleted() {
+        let base = std::env::temp_dir().join(format!("rustytools_speed_{}", std::process::id()));
+        let sub = base.join("speedtest");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("speedtest_x.csv"), "x").unwrap();
+        let b = base.to_str().unwrap();
+        assert_eq!(clear_log_files(b, "speedtest").unwrap(), 1);
+        std::fs::write(sub.join("speedtest_y.csv"), "x").unwrap();
+        delete_log_dir(b).unwrap();
+        assert!(!base.exists());
+    }
+
+    /// Every log subfolder a tool in src/ creates with `ensure_log_dir` and a
+    /// literal name must be in LOG_FILES, or its logs could never be deleted.
+    #[test]
+    fn every_tool_log_folder_is_deletable() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let needle = "ensure_log_dir(log_dir, \"";
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&src).unwrap().flatten() {
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            for part in text.split(needle).skip(1) {
+                found.push(part.split('"').next().unwrap().to_string());
+            }
+        }
+        assert!(found.len() >= 8, "found only {found:?}");
+        for sub in found {
+            assert!(
+                LOG_FILES.iter().any(|(s, _)| *s == sub),
+                "log subfolder {sub} is missing from LOG_FILES"
+            );
+        }
     }
 
     #[test]

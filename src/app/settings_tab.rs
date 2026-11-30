@@ -98,6 +98,7 @@ impl SettingsTab {
                 ("arp", "📇 ARP"),
                 ("packet", "📨 Packet sender"),
                 ("mtu", "📏 MTU test"),
+                ("speedtest", "🚀 Speedtest"),
                 ("netconfig", "🖧 Network config"),
             ] {
                 if ui.button(label).clicked() {

@@ -22,6 +22,7 @@ dns-lookup = "2"
 hickory-resolver = "0.24"
 mac_oui = { version = "0.4", features = ["with-db"] }
 socket2 = { version = "0.5", features = ["all"] }
+# Keep gzip/brotli off: compressed zeros would fake the Speedtest download speed.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]

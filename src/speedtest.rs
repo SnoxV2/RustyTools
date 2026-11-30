@@ -57,13 +57,13 @@ pub enum Phase {
     Upload,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Latency {
     pub median: Duration,
     pub jitter: Duration,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SpeedResult {
     pub server: String,
     pub latency: Option<Latency>,
@@ -108,13 +108,12 @@ pub(crate) fn latency_stats(samples: &[Duration]) -> Option<Latency> {
     Some(Latency { median, jitter })
 }
 
-/// Bits per second between the last point at or before `ramp_s` and the
-/// final point. `points` are (seconds since phase start, total bytes so far).
+/// Bits per second between the last point at or before `ramp_s` after the
+/// first bytes (setup time before them is not ramp-up) and the final point.
+/// `points` are (seconds since phase start, total bytes so far).
 pub(crate) fn trimmed_bps(points: &[(f64, u64)], ramp_s: f64) -> Option<f64> {
-    if points.len() < 2 {
-        return None;
-    }
-    let &(t0, b0) = points.iter().rev().find(|(t, _)| *t <= ramp_s)?;
+    let &(first, _) = points.iter().find(|(_, b)| *b > 0)?;
+    let &(t0, b0) = points.iter().rev().find(|(t, _)| *t <= first + ramp_s)?;
     let &(t1, b1) = points.last()?;
     let elapsed = t1 - t0;
     if elapsed <= 0.0 {
@@ -189,7 +188,8 @@ fn start_unchecked(
                 Method::Cloudflare => cloudflare_test(&params, &stop, &tx),
                 Method::Iperf3 { server } => iperf_test(server.as_deref(), &params, &stop, &tx),
             };
-            if let Ok(r) = &result {
+            // Only finished tests are logged.
+            if let (Ok(r), false) = (&result, stopped(&stop)) {
                 log_result(&mut file, &params.method, r);
             }
             send(&tx, SpeedEvent::Done(result));
@@ -337,25 +337,35 @@ fn cloudflare_test(
     };
 
     type Work<'a> = &'a (dyn Fn(Instant, &AtomicU64) -> Result<(), String> + Sync);
-    let throughput = |phase: Phase, label: &str, work: Work| -> Result<f64, String> {
+    let throughput = |phase: Phase, name: &str, work: Work| -> Result<f64, String> {
         if stopped(stop) {
             return Err(STOPPED.to_string());
         }
-        status(tx, label);
-        let (results, points) = run_phase(phase, p.streams.into(), p.duration, tx, work);
+        status(tx, format!("{name}…"));
+        let streams = usize::from(p.streams);
+        let (results, points) = run_phase(phase, streams, p.duration, tx, work);
         if stopped(stop) {
             return Err(STOPPED.to_string());
         }
-        if !results.iter().any(Result::is_ok) {
-            let first = results.into_iter().find_map(Result::err);
+        let ok = results.iter().filter(|r| r.is_ok()).count();
+        let first = results.into_iter().find_map(Result::err);
+        if ok == 0 {
             return Err(first.unwrap_or_else(|| "every stream failed".to_string()));
+        }
+        if ok < streams {
+            // The number stays, but it is lower than the line can do.
+            let e = first.unwrap_or_else(|| "stream thread panicked".to_string());
+            status(
+                tx,
+                format!("{name}: {} of {streams} streams failed: {e}", streams - ok),
+            );
         }
         trimmed_bps(&points, RAMP_S).ok_or_else(|| "too short to measure".to_string())
     };
-    let download = throughput(Phase::Download, "Download…", &|deadline, counter| {
+    let download = throughput(Phase::Download, "Download", &|deadline, counter| {
         cloudflare::download(&agent, deadline, stop, counter)
     });
-    let upload = throughput(Phase::Upload, "Upload…", &|deadline, counter| {
+    let upload = throughput(Phase::Upload, "Upload", &|deadline, counter| {
         cloudflare::upload(&agent, deadline, stop, counter)
     });
     finish(
@@ -397,56 +407,88 @@ fn iperf_run(
     (result, points)
 }
 
-fn iperf_error(host: &str, port: u16, e: IperfError) -> String {
-    match e {
-        IperfError::Busy => format!("{host}:{port} is busy"),
-        IperfError::Failed(e) => format!("{host}:{port}: {e}"),
+/// `host:port`, with an IPv6 host in brackets.
+fn host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
-/// Auto (FR) tries every candidate until one takes the download, and moves
-/// on whether a server is busy or fails (a busy server may just reset the
-/// connection). A custom server stops at its first error.
+fn iperf_error(host: &str, port: u16, e: IperfError) -> String {
+    let at = host_port(host, port);
+    match e {
+        IperfError::Busy => format!("{at} is busy"),
+        IperfError::Failed(e) => format!("{at}: {e}"),
+    }
+}
+
 fn iperf_test(
     custom: Option<&str>,
     p: &SpeedParams,
     stop: &AtomicBool,
     tx: &Sender<Event>,
 ) -> Result<SpeedResult, String> {
-    let auto = custom.is_none();
     let candidates = iperf::candidates(custom)?;
+    iperf_test_on(&candidates, custom.is_none(), p, stop, tx)
+}
+
+/// Auto (FR) (`auto`) tries the candidates in turn until one takes the
+/// download. A busy server, or one that fails during the test (a busy server
+/// may just reset the connection), moves on to the next port; a host that
+/// cannot be resolved or reached is skipped with all its ports. A custom
+/// server stops at its first error.
+fn iperf_test_on(
+    candidates: &[(String, u16)],
+    auto: bool,
+    p: &SpeedParams,
+    stop: &AtomicBool,
+    tx: &Sender<Event>,
+) -> Result<SpeedResult, String> {
     let stopped_err = || Err(STOPPED.to_string());
 
     // Latency then download, on the first candidate that takes the test.
     let mut last_error = String::new();
+    let mut any_busy = false;
+    let mut dead_hosts: Vec<&str> = Vec::new();
     let mut chosen = None;
-    for (host, port) in &candidates {
+    for (host, port) in candidates {
         if stopped(stop) {
             break;
         }
+        if dead_hosts.contains(&host.as_str()) {
+            continue;
+        }
+        let at = host_port(host, *port);
         let ip = match util::resolve_host(host) {
             Ok(ip) => ip,
-            Err(e) if auto => {
+            Err(e) => {
                 last_error = format!("{host}: {e}");
+                if !auto {
+                    return Err(last_error);
+                }
+                dead_hosts.push(host);
                 continue;
             }
-            Err(e) => return Err(format!("{host}: {e}")),
         };
         let addr = SocketAddr::new(ip, *port);
-        status(tx, format!("Latency to {host}:{port}…"));
+        status(tx, format!("Latency to {at}…"));
         let Some(latency) = connect_latency(addr) else {
-            last_error = format!("cannot connect to {host}:{port}");
-            if auto {
-                continue;
+            last_error = format!("cannot connect to {at}");
+            if !auto {
+                return Err(last_error);
             }
-            return Err(last_error);
+            dead_hosts.push(host);
+            continue;
         };
-        status(tx, format!("Download from {host}:{port}…"));
+        status(tx, format!("Download from {at}…"));
         let (result, points) = iperf_run(Phase::Download, addr, p, stop, tx);
         let download = match result {
             _ if stopped(stop) => stopped_err(),
             Ok(_) => trimmed_bps(&points, RAMP_S).ok_or_else(|| "too short to measure".to_string()),
             Err(e) => {
+                any_busy |= matches!(e, IperfError::Busy);
                 last_error = iperf_error(host, *port, e);
                 if auto {
                     continue;
@@ -461,10 +503,14 @@ fn iperf_test(
         if stopped(stop) {
             return Err(STOPPED.to_string());
         }
-        status(tx, format!("Last error: {last_error}"));
-        return Err(ALL_BUSY.to_string());
+        if any_busy {
+            return Err(ALL_BUSY.to_string());
+        }
+        return Err(format!(
+            "Cannot reach any Auto (FR) iperf3 server (last error: {last_error})."
+        ));
     };
-    let server = format!("{host}:{port}");
+    let server = host_port(host, port);
     send(tx, SpeedEvent::Server(server.clone()));
 
     // Upload on the same server; Auto falls back to the host's other ports.
@@ -480,7 +526,7 @@ fn iperf_test(
             upload = stopped_err();
             break;
         }
-        status(tx, format!("Upload to {host}:{port}…"));
+        status(tx, format!("Upload to {}…", host_port(host, port)));
         let (result, _) = iperf_run(Phase::Upload, SocketAddr::new(ip, port), p, stop, tx);
         upload = match result {
             _ if stopped(stop) => stopped_err(),
@@ -521,6 +567,22 @@ mod tests {
         ];
         assert_eq!(trimmed_bps(&pts, RAMP_S), Some(100_000_000.0));
         assert_eq!(trimmed_bps(&[(0.0, 0)], RAMP_S), None);
+        assert_eq!(trimmed_bps(&[(0.0, 0), (1.0, 0), (2.0, 0)], RAMP_S), None);
+    }
+
+    #[test]
+    fn the_ramp_up_second_starts_with_the_first_bytes() {
+        // 1.5 s of setup with no data, then the same transfer as above.
+        let pts = [
+            (0.0, 0),
+            (0.5, 0),
+            (1.0, 0),
+            (1.5, 100_000),
+            (2.5, 500_000),
+            (4.5, 25_500_000),
+            (6.5, 50_500_000),
+        ];
+        assert_eq!(trimmed_bps(&pts, RAMP_S), Some(100_000_000.0));
     }
 
     fn params(method: Method, streams: u8, secs: u64) -> SpeedParams {
@@ -583,7 +645,74 @@ mod tests {
         let r = wait_done(&rx, Duration::from_secs(2)).unwrap();
         assert!(t.elapsed() < Duration::from_secs(2));
         assert!(r.download_bps.is_none() && r.upload_bps.is_none());
+        // A stopped test is not logged: header only.
+        let csv = std::fs::read_to_string(&session.log_file).unwrap();
+        assert_eq!(csv.lines().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `iperf_test_on` in Auto mode over `addrs`, and the status lines sent.
+    fn auto_on(addrs: &[SocketAddr]) -> (Result<SpeedResult, String>, Vec<String>) {
+        let list: Vec<(String, u16)> = addrs
+            .iter()
+            .map(|a| (a.ip().to_string(), a.port()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let p = params(Method::Iperf3 { server: None }, 1, 2);
+        let r = iperf_test_on(&list, true, &p, &stop, &tx);
+        let statuses = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Speed(SpeedEvent::Status(s)) => Some(s),
+                _ => None,
+            })
+            .collect();
+        (r, statuses)
+    }
+
+    fn closed_port() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[test]
+    fn auto_moves_past_a_busy_server() {
+        let busy = iperf::fake_server::spawn(true, false);
+        let healthy = iperf::fake_server::spawn(false, false);
+        let r = auto_on(&[busy, healthy]).0.unwrap();
+        assert_eq!(r.server, healthy.to_string());
+        assert!(r.download_bps.is_some() && r.upload_bps.is_some());
+    }
+
+    #[test]
+    fn auto_with_every_server_busy_says_so() {
+        let busy = [
+            iperf::fake_server::spawn(true, false),
+            iperf::fake_server::spawn(true, false),
+        ];
+        assert_eq!(auto_on(&busy).0.unwrap_err(), ALL_BUSY);
+    }
+
+    #[test]
+    fn auto_skips_an_unreachable_host_and_says_so() {
+        let (r, statuses) = auto_on(&[closed_port(), closed_port()]);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("Cannot reach any Auto (FR) iperf3 server (last error: cannot connect to 127.0.0.1:"), "{e}");
+        // The host's second port is not tried.
+        let tried = statuses
+            .iter()
+            .filter(|s| s.starts_with("Latency to"))
+            .count();
+        assert_eq!(tried, 1, "{statuses:?}");
+    }
+
+    #[test]
+    fn ipv6_hosts_get_brackets() {
+        assert_eq!(host_port("::1", 5201), "[::1]:5201");
+        assert_eq!(host_port("srv.lan", 5201), "srv.lan:5201");
     }
 
     #[test]

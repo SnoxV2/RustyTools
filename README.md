@@ -64,6 +64,8 @@ and `cargo test` on all three systems.
 - **Logs**: every tool writes timestamped files to `Documents/RustyTools/logs`
   (changeable in Settings). Settings can also delete them, or remove every
   file RustyTools wrote and quit.
+- **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
+  default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240.
 - **Privacy**: no telemetry, no update check; nothing is sent unless you start
   a test.
 
