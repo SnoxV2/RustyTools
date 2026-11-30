@@ -64,22 +64,43 @@ pub fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("rustytools-config.json"))
 }
 
+/// Where an unreadable config file is kept (`config.json.bak`), and where a
+/// save is written before it replaces the config (`config.json.tmp`).
+fn sibling(path: &Path, ext: &str) -> PathBuf {
+    path.with_extension(format!("json.{ext}"))
+}
+
 impl AppConfig {
     pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_from(&config_path())
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = config_path();
+        self.save_to(&config_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            // Keep the unreadable file: the next save would overwrite it.
+            let _ = std::fs::rename(path, sibling(path, "bak"));
+            Self::default()
+        })
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create config directory: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+        // Write then rename: a crash mid-write leaves the old config intact.
+        let tmp = sibling(path, "tmp");
+        std::fs::write(&tmp, json)
+            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("failed to write {}: {e}", path.display()))
     }
 }
 
@@ -97,10 +118,12 @@ pub fn remove_traces(log_dir: &str) -> Result<(), String> {
     }
 
     let path = config_path();
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot delete {}: {e}", path.display())),
+    for file in [path.clone(), sibling(&path, "bak"), sibling(&path, "tmp")] {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot delete {}: {e}", file.display())),
+        }
     }
     if let Some(dir) = path.parent() {
         remove_empty_app_dirs(dir);
@@ -129,6 +152,32 @@ fn remove_empty_app_dirs(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_config_is_kept_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rt_cfg_load_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // Saved settings come back as they were.
+        let cfg = AppConfig {
+            mtu_target: "9.9.9.9".to_string(),
+            ..Default::default()
+        };
+        cfg.save_to(&path).unwrap();
+        assert_eq!(AppConfig::load_from(&path).mtu_target, "9.9.9.9");
+        assert!(!sibling(&path, "tmp").exists());
+
+        // A broken file gives the defaults, and the file is kept as .bak.
+        std::fs::write(&path, "{ \"mtu_target\": \"9.9.9.9\", oops").unwrap();
+        assert_eq!(
+            AppConfig::load_from(&path).mtu_target,
+            AppConfig::default().mtu_target
+        );
+        let kept = std::fs::read_to_string(sibling(&path, "bak")).unwrap();
+        assert!(kept.contains("oops"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn only_empty_app_folders_are_removed() {

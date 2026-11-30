@@ -21,7 +21,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([640.0, 460.0])
+            // 540: the navigation rail needs ~520 px (Settings sits at its bottom).
+            .with_min_inner_size([640.0, 540.0])
             .with_icon(logo::icon()),
         ..Default::default()
     };

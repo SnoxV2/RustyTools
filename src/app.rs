@@ -689,11 +689,15 @@ fn nav_section(ui: &mut egui::Ui, title: &str) {
 fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
     let size = egui::vec2(ui.available_width(), 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    // Painted by hand, so name it for screen readers.
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let fill = if selected {
             theme::NAV_SELECTED
-        } else if resp.hovered() {
+        } else if resp.hovered() || resp.has_focus() {
             theme::NAV_HOVER
         } else {
             egui::Color32::TRANSPARENT
