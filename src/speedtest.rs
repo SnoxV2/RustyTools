@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+mod iperf;
+
 /// Where the throughput measurement runs.
 pub enum Method {
     Cloudflare,
