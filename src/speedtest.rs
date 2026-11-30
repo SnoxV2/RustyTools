@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+mod cloudflare;
 mod iperf;
 
 /// Where the throughput measurement runs.
