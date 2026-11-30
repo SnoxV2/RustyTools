@@ -37,6 +37,7 @@ pub enum Event {
     Ping(ping::PingEvent),
     Trace(traceroute::TraceEvent),
     Mtu(crate::mtu::MtuEvent),
+    Speed(crate::speedtest::SpeedEvent),
     Dns(DnsEvent),
     Arp(ArpEvent),
     /// One result line of the packet sender.
@@ -450,6 +451,7 @@ impl RustyToolsApp {
                 Event::Ping(ev) => self.ping.on_event(ev),
                 Event::Trace(ev) => self.trace.on_event(ev),
                 Event::Mtu(ev) => self.mtu.on_event(ev),
+                Event::Speed(_ev) => {} // the Speedtest page comes next
                 Event::Dns(ev) => self.dns.on_event(ev),
                 Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),

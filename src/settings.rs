@@ -23,6 +23,13 @@ pub struct AppConfig {
     pub mtu_max: u16,
     pub mtu_attempts: u8,
     pub mtu_timeout_s: f32,
+    /// "cloudflare" or "iperf3".
+    pub speed_method: String,
+    /// Empty = Auto (French public servers).
+    pub speed_iperf_server: String,
+    pub speed_streams: u8,
+    /// Per direction.
+    pub speed_duration_s: u8,
 }
 
 impl Default for AppConfig {
@@ -46,6 +53,10 @@ impl Default for AppConfig {
             mtu_max: 1500,
             mtu_attempts: 3,
             mtu_timeout_s: 1.0,
+            speed_method: "cloudflare".to_string(),
+            speed_iperf_server: String::new(),
+            speed_streams: 4,
+            speed_duration_s: 10,
         }
     }
 }
@@ -177,6 +188,15 @@ mod tests {
         let kept = std::fs::read_to_string(sibling(&path, "bak")).unwrap();
         assert!(kept.contains("oops"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn old_configs_get_speedtest_defaults() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.speed_method, "cloudflare");
+        assert_eq!(cfg.speed_iperf_server, "");
+        assert_eq!(cfg.speed_streams, 4);
+        assert_eq!(cfg.speed_duration_s, 10);
     }
 
     #[test]

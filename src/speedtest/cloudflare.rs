@@ -61,6 +61,8 @@ pub(super) fn latency_samples(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_server_timing)
             .unwrap_or_default();
+        // Read the (empty) body to the end so the connection goes back to the pool.
+        let _ = io::copy(&mut resp.into_body().into_reader(), &mut io::sink());
         Ok::<_, String>(elapsed.saturating_sub(server))
     };
     get()?;
