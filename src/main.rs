@@ -13,6 +13,7 @@ mod netconfig;
 mod packet;
 mod ping;
 mod settings;
+mod speedtest;
 mod theme;
 mod traceroute;
 mod util;
