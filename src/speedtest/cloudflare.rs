@@ -40,6 +40,22 @@ fn ended(deadline: Instant, stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed) || Instant::now() >= deadline
 }
 
+/// The user-facing cause of a failed request: rate limiting and outages get
+/// plain advice, anything else is the error text.
+fn describe(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(code @ (429 | 503)) => {
+            let what = if *code == 429 {
+                "is rate-limiting this IP"
+            } else {
+                "is unavailable"
+            };
+            format!("Cloudflare {what} (HTTP {code}). Wait a few minutes, or use iperf3.")
+        }
+        e => e.to_string(),
+    }
+}
+
 /// `n` round trips, each net of the time Cloudflare reports spending on the
 /// request. A first request opens the connection (TLS) and is not counted.
 pub(super) fn latency_samples(
@@ -50,10 +66,7 @@ pub(super) fn latency_samples(
     let url = format!("https://{SERVER}/__down?bytes=0");
     let get = || {
         let start = Instant::now();
-        let resp = agent
-            .get(&url)
-            .call()
-            .map_err(|e| format!("Cloudflare latency failed: {e}"))?;
+        let resp = agent.get(&url).call().map_err(|e| describe(&e))?;
         let elapsed = start.elapsed();
         let server = resp
             .headers()
@@ -84,7 +97,7 @@ pub(super) fn download(
     let mut buf = vec![0u8; CHUNK];
     while !ended(deadline, stop) {
         let result = (|| -> Result<(), String> {
-            let resp = agent.get(&url).call().map_err(|e| e.to_string())?;
+            let resp = agent.get(&url).call().map_err(|e| describe(&e))?;
             let mut body = resp.into_body().into_reader();
             while !ended(deadline, stop) {
                 match body.read(&mut buf).map_err(|e| e.to_string())? {
@@ -100,7 +113,7 @@ pub(super) fn download(
             if ended(deadline, stop) {
                 return Ok(());
             }
-            return Err(format!("Cloudflare download failed: {e}"));
+            return Err(e);
         }
     }
     Ok(())
@@ -150,7 +163,7 @@ pub(super) fn upload(
             if ended(deadline, stop) {
                 return Ok(());
             }
-            return Err(format!("Cloudflare upload failed: {e}"));
+            return Err(describe(&e));
         }
     }
     Ok(())
@@ -172,6 +185,19 @@ mod tests {
             Some(Duration::from_millis(3))
         );
         assert_eq!(parse_server_timing("nothing"), None);
+    }
+
+    #[test]
+    fn rate_limit_and_outage_get_plain_advice() {
+        assert_eq!(
+            describe(&ureq::Error::StatusCode(429)),
+            "Cloudflare is rate-limiting this IP (HTTP 429). Wait a few minutes, or use iperf3."
+        );
+        assert!(describe(&ureq::Error::StatusCode(503)).contains("unavailable (HTTP 503)"));
+        assert_eq!(
+            describe(&ureq::Error::StatusCode(404)),
+            ureq::Error::StatusCode(404).to_string()
+        );
     }
 
     #[test]
