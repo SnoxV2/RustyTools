@@ -12,6 +12,7 @@ egui) for **Windows, macOS and Linux**.
 | 📡 **Ping** | Several targets at once, live stats (loss, RTT, jitter) and latency graph. Packet size and Don't Fragment for MTU tests. |
 | 🗺 **Traceroute** | MTR-style: every hop probed live (loss, latency, jitter), path re-checked every 60 s, ICMP rate-limiting flagged. |
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
+| 🚀 **Speedtest** | Download, upload and latency through Cloudflare, or an iperf3 server (public French servers or your own). |
 | 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |

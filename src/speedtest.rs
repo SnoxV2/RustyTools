@@ -4,9 +4,6 @@
 //! the TCP ramp-up. `start` runs a test (latency, download, upload) in a
 //! background thread and logs each finished test to a CSV file.
 
-// Until the Speedtest page calls `start` and reads its events (next commit).
-#![allow(dead_code)]
-
 use std::fs::File;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -56,7 +53,6 @@ pub struct SpeedParams {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Phase {
-    Latency,
     Download,
     Upload,
 }
@@ -67,6 +63,7 @@ pub struct Latency {
     pub jitter: Duration,
 }
 
+#[derive(Clone)]
 pub struct SpeedResult {
     pub server: String,
     pub latency: Option<Latency>,

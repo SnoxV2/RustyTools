@@ -1,0 +1,369 @@
+//! Speedtest page: download, upload and latency through Cloudflare or an
+//! iperf3 server.
+
+use std::time::Duration;
+
+use eframe::egui;
+use egui_plot::{Legend, Line, Plot, PlotPoints};
+
+use super::{error_label, fmt_ms_opt, log_files_ui, run_button, Shared};
+use crate::speedtest::{
+    self, Method, Phase, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S, STREAMS,
+};
+use crate::{theme, util};
+
+/// One finished test of this session.
+struct HistoryRow {
+    time: String,
+    method: &'static str,
+    result: SpeedResult,
+}
+
+#[derive(Default)]
+pub(super) struct SpeedTab {
+    session: Option<SpeedSession>,
+    /// Method label of the running test, for the history.
+    method: &'static str,
+    status: String,
+    /// Parts that failed in the last test (their status lines), shown with the result.
+    failures: Vec<String>,
+    download: Vec<[f64; 2]>,
+    upload: Vec<[f64; 2]>,
+    result: Option<Result<SpeedResult, String>>,
+    history: Vec<HistoryRow>,
+    error: Option<String>,
+}
+
+impl SpeedTab {
+    pub(super) fn is_running(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_running())
+    }
+
+    pub(super) fn on_event(&mut self, ev: SpeedEvent) {
+        match ev {
+            SpeedEvent::Status(message) => {
+                if message.contains(" failed: ") {
+                    self.failures.push(message.clone());
+                }
+                self.status = message;
+            }
+            SpeedEvent::Server(name) => self.status = format!("Server: {name}"),
+            SpeedEvent::Sample { phase, t, bps } => {
+                let series = match phase {
+                    Phase::Download => &mut self.download,
+                    Phase::Upload => &mut self.upload,
+                };
+                // An Auto retry on another server restarts the phase at 0.
+                if series.last().is_some_and(|p| t < p[0]) {
+                    series.clear();
+                }
+                series.push([t, bps / 1e6]);
+            }
+            SpeedEvent::Done(result) => {
+                self.status.clear();
+                if let Ok(r) = &result {
+                    self.history.insert(
+                        0,
+                        HistoryRow {
+                            time: util::now_str(),
+                            method: self.method,
+                            result: r.clone(),
+                        },
+                    );
+                }
+                self.result = Some(result);
+            }
+        }
+    }
+
+    fn start(&mut self, shared: &Shared) {
+        self.error = None;
+        let cfg = &shared.config;
+        let iperf = cfg.speed_method == "iperf3";
+        let server = cfg.speed_iperf_server.trim();
+        let method = if iperf {
+            Method::Iperf3 {
+                server: (!server.is_empty()).then(|| server.to_string()),
+            }
+        } else {
+            Method::Cloudflare
+        };
+        let params = SpeedParams {
+            method,
+            streams: cfg.speed_streams,
+            duration: Duration::from_secs(cfg.speed_duration_s.into()),
+        };
+        match speedtest::start(params, &cfg.log_dir, shared.tx.clone()) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.method = if iperf { "iperf3" } else { "Cloudflare" };
+                self.download.clear();
+                self.upload.clear();
+                self.result = None;
+                self.failures.clear();
+                self.status = "starting…".to_string();
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        let running = self.is_running();
+
+        egui::SidePanel::left("speed_side")
+            .frame(crate::theme::side_panel_frame())
+            .resizable(true)
+            .default_width(290.0)
+            .width_range(190.0..=440.0)
+            .show(ctx, |ui| self.side_panel(ui, shared, running));
+
+        egui::CentralPanel::default()
+            .frame(crate::theme::central_frame())
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("speed_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.results(ui, running));
+            });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui, shared: &mut Shared, running: bool) {
+        ui.add_space(6.0);
+        ui.heading("Speedtest");
+        ui.add_space(4.0);
+        ui.weak(
+            "Measures download, upload and latency through Cloudflare, or through an \
+             iperf3 server (public French servers or your own).",
+        );
+        ui.add_space(8.0);
+
+        let cfg = &mut shared.config;
+        let mut changed = false;
+        ui.add_enabled_ui(!running, |ui| {
+            changed |= ui
+                .radio_value(
+                    &mut cfg.speed_method,
+                    "cloudflare".to_string(),
+                    "Cloudflare",
+                )
+                .changed();
+            changed |= ui
+                .radio_value(&mut cfg.speed_method, "iperf3".to_string(), "iperf3")
+                .changed();
+        });
+        ui.add_space(6.0);
+        let iperf = cfg.speed_method == "iperf3";
+        ui.label("iperf3 server:");
+        changed |= ui
+            .add_enabled(
+                !running && iperf,
+                egui::TextEdit::singleline(&mut cfg.speed_iperf_server)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(
+                        egui::RichText::new("Auto (French public servers) — or host:port")
+                            .color(theme::HINT),
+                    ),
+            )
+            .changed();
+        ui.add_space(6.0);
+        let duration = (*DURATION_S.start() as u8)..=(*DURATION_S.end() as u8);
+        egui::Grid::new("speed_params")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Parallel streams:");
+                changed |= ui
+                    .add_enabled(
+                        !running,
+                        egui::DragValue::new(&mut cfg.speed_streams).range(STREAMS),
+                    )
+                    .changed();
+                ui.end_row();
+                ui.label("Duration per direction (s):");
+                changed |= ui
+                    .add_enabled(
+                        !running,
+                        egui::DragValue::new(&mut cfg.speed_duration_s).range(duration),
+                    )
+                    .changed();
+                ui.end_row();
+            });
+        if changed {
+            shared.config_changed();
+        }
+        ui.add_space(10.0);
+
+        if run_button(ui, running, "▶ Start test") {
+            if running {
+                if let Some(session) = &self.session {
+                    session.stop();
+                }
+            } else {
+                self.start(shared);
+            }
+        }
+        error_label(ui, self.error.as_deref());
+
+        ui.add_space(10.0);
+        if ui
+            .add_enabled(!running, egui::Button::new("✖ Clear results"))
+            .on_disabled_hover_text("Stop the running test first")
+            .clicked()
+        {
+            self.download.clear();
+            self.upload.clear();
+            self.result = None;
+            self.failures.clear();
+            self.history.clear();
+        }
+        shared.delete_logs_ui(ui, "speedtest", !running);
+        if let Some(session) = &self.session {
+            log_files_ui(ui, std::slice::from_ref(&session.log_file));
+        }
+    }
+
+    fn results(&self, ui: &mut egui::Ui, running: bool) {
+        ui.add_space(4.0);
+        if running {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&self.status);
+            });
+            ui.add_space(8.0);
+        }
+        match &self.result {
+            Some(Ok(result)) => {
+                result_card(ui, result);
+                for failure in &self.failures {
+                    ui.colored_label(theme::WARN, failure);
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::DANGER, e);
+            }
+            None if self.history.is_empty() && !running => {
+                ui.label(
+                    "Start a test to measure your download and upload speed and your \
+                     latency. Cloudflare needs no setup; iperf3 tests against a public \
+                     French server or one of yours.",
+                );
+                return;
+            }
+            None => {}
+        }
+        if !self.download.is_empty() || !self.upload.is_empty() {
+            ui.add_space(12.0);
+            self.plot(ui);
+        }
+        if !self.history.is_empty() {
+            ui.add_space(12.0);
+            ui.heading("This session");
+            ui.add_space(4.0);
+            history_table(ui, &self.history);
+        }
+    }
+
+    fn plot(&self, ui: &mut egui::Ui) {
+        Plot::new("speed_plot")
+            .legend(Legend::default())
+            .include_y(0.0)
+            .height(220.0)
+            .x_axis_label("seconds")
+            .y_axis_label("Mbit/s")
+            .label_formatter(|name, value| {
+                format!("{name}\n{:.1} s — {:.1} Mbit/s", value.x, value.y)
+            })
+            .show(ui, |plot_ui| {
+                plot_ui.line(
+                    Line::new(PlotPoints::from(self.download.clone()))
+                        .color(theme::ACCENT)
+                        .name("Download"),
+                );
+                plot_ui.line(
+                    Line::new(PlotPoints::from(self.upload.clone()))
+                        .color(theme::OK)
+                        .name("Upload"),
+                );
+            });
+    }
+}
+
+fn result_card(ui: &mut egui::Ui, r: &SpeedResult) {
+    theme::card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let values = |ui: &mut egui::Ui| {
+            big_value(ui, "↓ Download", fmt_mbps(r.download_bps));
+            big_value(ui, "↑ Upload", fmt_mbps(r.upload_bps));
+            big_value(ui, "Latency", fmt_latency(r));
+        };
+        // Side by side when there is room, stacked in a narrow window.
+        if ui.available_width() > 560.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 36.0;
+                values(ui);
+            });
+        } else {
+            values(ui);
+        }
+        ui.add_space(6.0);
+        ui.weak(format!("Server: {}", r.server));
+    });
+}
+
+fn big_value(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.vertical(|ui| {
+        ui.add(egui::Label::new(egui::RichText::new(label).color(theme::TEXT_MUTED)).extend());
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(value)
+                    .family(egui::FontFamily::Name(theme::INTER_SEMIBOLD.into()))
+                    .size(30.0)
+                    .color(theme::ACCENT),
+            )
+            .extend(),
+        );
+    });
+}
+
+/// "845 Mbit/s" at 100 and above, "93.4 Mbit/s" below, "—" when not measured.
+fn fmt_mbps(bps: Option<f64>) -> String {
+    match bps.map(|b| b / 1e6) {
+        None => "—".to_string(),
+        Some(m) if m >= 100.0 => format!("{m:.0} Mbit/s"),
+        Some(m) => format!("{m:.1} Mbit/s"),
+    }
+}
+
+/// "12.3 ms ±1.4", or "—".
+fn fmt_latency(r: &SpeedResult) -> String {
+    match r.latency {
+        None => "—".to_string(),
+        Some(l) => format!(
+            "{} ±{:.1}",
+            fmt_ms_opt(Some(l.median)),
+            l.jitter.as_secs_f64() * 1000.0
+        ),
+    }
+}
+
+fn history_table(ui: &mut egui::Ui, rows: &[HistoryRow]) {
+    egui::Grid::new("speed_history")
+        .striped(true)
+        .min_col_width(60.0)
+        .spacing(egui::vec2(16.0, 5.0))
+        .show(ui, |ui| {
+            for header in ["Time", "Method", "Server", "↓", "↑", "Latency"] {
+                ui.strong(header);
+            }
+            ui.end_row();
+            for row in rows {
+                ui.label(&row.time);
+                ui.label(row.method);
+                ui.weak(&row.result.server);
+                ui.label(fmt_mbps(row.result.download_bps));
+                ui.label(fmt_mbps(row.result.upload_bps));
+                ui.label(fmt_latency(&row.result));
+                ui.end_row();
+            }
+        });
+}
