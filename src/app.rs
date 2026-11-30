@@ -22,6 +22,7 @@ mod netconfig_tab;
 mod packet_tab;
 mod ping_tab;
 mod settings_tab;
+mod speedtest_tab;
 mod trace_tab;
 
 use arp_tab::ArpTab;
@@ -31,12 +32,14 @@ use netconfig_tab::NetTab;
 use packet_tab::PacketTab;
 use ping_tab::PingTab;
 use settings_tab::SettingsTab;
+use speedtest_tab::SpeedTab;
 use trace_tab::TraceTab;
 
 pub enum Event {
     Ping(ping::PingEvent),
     Trace(traceroute::TraceEvent),
     Mtu(crate::mtu::MtuEvent),
+    Speed(crate::speedtest::SpeedEvent),
     Dns(DnsEvent),
     Arp(ArpEvent),
     /// One result line of the packet sender.
@@ -56,6 +59,7 @@ enum Tab {
     Ping,
     Traceroute,
     Mtu,
+    Speed,
     Dns,
     Arp,
     Packet,
@@ -398,6 +402,7 @@ pub struct RustyToolsApp {
     ping: PingTab,
     trace: TraceTab,
     mtu: MtuTab,
+    speed: SpeedTab,
     dns: DnsTab,
     arp: ArpTab,
     packet: PacketTab,
@@ -435,6 +440,7 @@ impl RustyToolsApp {
             ping: PingTab::default(),
             trace: TraceTab::default(),
             mtu: MtuTab::default(),
+            speed: SpeedTab::default(),
             dns: DnsTab::default(),
             arp: ArpTab::default(),
             packet: PacketTab::default(),
@@ -450,6 +456,7 @@ impl RustyToolsApp {
                 Event::Ping(ev) => self.ping.on_event(ev),
                 Event::Trace(ev) => self.trace.on_event(ev),
                 Event::Mtu(ev) => self.mtu.on_event(ev),
+                Event::Speed(ev) => self.speed.on_event(ev),
                 Event::Dns(ev) => self.dns.on_event(ev),
                 Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),
@@ -463,6 +470,7 @@ impl RustyToolsApp {
         self.ping.is_running()
             || self.trace.is_running()
             || self.mtu.is_running()
+            || self.speed.is_running()
             || self.dns.is_busy()
             || self.arp.is_busy()
             || self.packet.is_running()
@@ -502,6 +510,7 @@ impl RustyToolsApp {
                     (Tab::Ping, "📡", "Ping"),
                     (Tab::Traceroute, "\u{1F5FA}", "Traceroute"),
                     (Tab::Mtu, "📏", "MTU test"),
+                    (Tab::Speed, "🚀", "Speedtest"),
                     (Tab::Dns, "🌐", "DNS"),
                     (Tab::Packet, "📨", "Packet sender"),
                 ],
@@ -584,6 +593,7 @@ impl eframe::App for RustyToolsApp {
             Tab::Ping => self.ping.ui(ctx, shared),
             Tab::Traceroute => self.trace.ui(ctx, shared),
             Tab::Mtu => self.mtu.ui(ctx, shared),
+            Tab::Speed => self.speed.ui(ctx, shared),
             Tab::Dns => self.dns.ui(ctx, shared),
             Tab::Arp => self.arp.ui(ctx, shared),
             Tab::Packet => self.packet.ui(ctx, shared),
@@ -689,11 +699,15 @@ fn nav_section(ui: &mut egui::Ui, title: &str) {
 fn nav_item(ui: &mut egui::Ui, selected: bool, icon: &str, label: &str) -> bool {
     let size = egui::vec2(ui.available_width(), 34.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    // Painted by hand, so name it for screen readers.
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let fill = if selected {
             theme::NAV_SELECTED
-        } else if resp.hovered() {
+        } else if resp.hovered() || resp.has_focus() {
             theme::NAV_HOVER
         } else {
             egui::Color32::TRANSPARENT
