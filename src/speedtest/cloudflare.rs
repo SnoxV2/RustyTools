@@ -11,8 +11,10 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const CHUNK: usize = 64 * 1024;
 /// Request sizes: large, since a transfer ends at the deadline anyway, and
 /// every new request costs a round trip (and counts toward rate limiting).
-const DOWN_BYTES: u64 = 100_000_000;
+const DOWN_BYTES: u64 = 50_000_000;
 const UP_BYTES: u64 = 50_000_000;
+// Cloudflare answers 403 to `__down?bytes=` of 100 MB or more (checked 12/2026).
+const _: () = assert!(DOWN_BYTES < 100_000_000);
 /// Latency: fewer good samples than this is a failure.
 const MIN_SAMPLES: usize = 5;
 
