@@ -20,8 +20,8 @@ use crate::util;
 
 mod iperf;
 
-use iperf::IperfError;
 pub use iperf::FR_SERVERS;
+use iperf::{IperfError, Mode};
 
 pub const STREAMS: RangeInclusive<u8> = 1..=16;
 /// Seconds per direction.
@@ -31,6 +31,10 @@ const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 /// How often a phase checks whether its workers have ended.
 const POLL: Duration = Duration::from_millis(20);
 const IPERF_CONNECTS: usize = 5;
+/// How often the latency is probed while a test loads the line.
+const LOAD_PROBE_EVERY: Duration = Duration::from_millis(250);
+/// Total UDP target rate per direction, Mbit/s.
+pub const UDP_MBPS: RangeInclusive<u32> = 1..=10_000;
 /// The error of a part that `stop` cut short (never shown as a failure).
 const STOPPED: &str = "Stopped.";
 const ALL_BUSY: &str = "The public iperf3 servers tried are all busy. Try again later, \
@@ -49,6 +53,10 @@ pub struct SpeedParams {
     pub server: Server,
     pub streams: u8,
     pub duration: Duration,
+    /// UDP at this total rate (Mbit/s) instead of TCP.
+    pub udp_mbps: Option<u32>,
+    /// Download and upload at the same time (iperf3 `--bidir`).
+    pub bidir: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,14 +71,45 @@ pub struct Latency {
     pub jitter: Duration,
 }
 
+/// What the receiving side of a UDP direction saw, as iperf3 counts it:
+/// `packets` is the highest sequence number received.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UdpStats {
+    pub packets: u64,
+    pub lost: u64,
+    /// `None`: not reported (esnet servers do not send it).
+    pub out_of_order: Option<u64>,
+    pub jitter: Duration,
+}
+
+impl UdpStats {
+    pub fn loss_pct(&self) -> f64 {
+        if self.packets == 0 {
+            0.0
+        } else {
+            self.lost as f64 * 100.0 / self.packets as f64
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SpeedResult {
     pub server: String,
+    /// "TCP", "UDP 100 Mbit/s", with ", both at once" for `bidir`.
+    pub test: String,
+    /// Idle latency, before the test.
     pub latency: Option<Latency>,
     pub download_bps: Option<f64>,
     pub upload_bps: Option<f64>,
+    /// Latency while downloading / uploading (both at once: the same).
+    pub download_latency: Option<Latency>,
+    pub upload_latency: Option<Latency>,
+    pub download_udp: Option<UdpStats>,
+    pub upload_udp: Option<UdpStats>,
 }
 
+// A handful of events per test: the size of `Done` does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum SpeedEvent {
     Status(String),
     Server(String),
@@ -200,6 +239,13 @@ pub fn start(
             DURATION_S.end()
         ));
     }
+    if params.udp_mbps.is_some_and(|m| !UDP_MBPS.contains(&m)) {
+        return Err(format!(
+            "The UDP rate must be between {} and {} Mbit/s.",
+            UDP_MBPS.start(),
+            UDP_MBPS.end()
+        ));
+    }
     start_unchecked(params, log_dir, tx)
 }
 
@@ -216,7 +262,7 @@ fn start_unchecked(
         .map_err(|e| format!("failed to create log file {}: {e}", path.display()))?;
     let _ = writeln!(
         file,
-        "timestamp;server;download_mbps;upload_mbps;latency_ms;jitter_ms"
+        "timestamp;server;test;download_mbps;upload_mbps;latency_ms;jitter_ms;download_latency_ms;upload_latency_ms;download_loss_pct;upload_loss_pct;download_udp_jitter_ms;upload_udp_jitter_ms"
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -256,26 +302,46 @@ fn log_result(file: &mut File, r: &SpeedResult) {
         d.map(|d| format!("{:.3}", d.as_secs_f64() * 1000.0))
             .unwrap_or_default()
     };
+    let loss = |u: Option<UdpStats>| {
+        u.map(|u| format!("{:.3}", u.loss_pct()))
+            .unwrap_or_default()
+    };
     let _ = writeln!(
         file,
-        "{};{};{};{};{};{}",
+        "{};{};{};{};{};{};{};{};{};{};{};{};{}",
         util::now_str(),
         r.server,
+        r.test,
         mbps(r.download_bps),
         mbps(r.upload_bps),
         ms(r.latency.map(|l| l.median)),
         ms(r.latency.map(|l| l.jitter)),
+        ms(r.download_latency.map(|l| l.median)),
+        ms(r.upload_latency.map(|l| l.median)),
+        loss(r.download_udp),
+        loss(r.upload_udp),
+        ms(r.download_udp.map(|u| u.jitter)),
+        ms(r.upload_udp.map(|u| u.jitter)),
     );
     let _ = file.flush();
 }
 
-/// The result: `None` for each failed part, named in a status line.
+/// One direction's figures.
+struct Part {
+    bps: f64,
+    udp: Option<UdpStats>,
+}
+
+/// The result: `None` for each failed part, named in a status line. The
+/// latency under load of a failed part is left out too.
 fn finish(
     tx: &Sender<Event>,
     server: String,
+    p: &SpeedParams,
     latency: Latency,
-    download: Result<f64, String>,
-    upload: Result<f64, String>,
+    download: Result<Part, String>,
+    upload: Result<Part, String>,
+    loaded: [Option<Latency>; 2],
 ) -> Result<SpeedResult, String> {
     let failures = [
         ("Download", download.as_ref().err()),
@@ -286,64 +352,73 @@ fn finish(
             status(tx, format!("{part} failed: {e}"));
         }
     }
+    let (download, upload) = (download.ok(), upload.ok());
+    let proto = p
+        .udp_mbps
+        .map_or("TCP".to_string(), |m| format!("UDP {m} Mbit/s"));
     Ok(SpeedResult {
         server,
+        test: if p.bidir {
+            format!("{proto}, both at once")
+        } else {
+            proto
+        },
         latency: Some(latency),
-        download_bps: download.ok(),
-        upload_bps: upload.ok(),
+        download_bps: download.as_ref().map(|d| d.bps),
+        upload_bps: upload.as_ref().map(|u| u.bps),
+        download_latency: download.as_ref().and(loaded[0]),
+        upload_latency: upload.as_ref().and(loaded[1]),
+        download_udp: download.and_then(|d| d.udp),
+        upload_udp: upload.and_then(|u| u.udp),
     })
 }
 
-/// One throughput phase: `workers` threads run `work(deadline, counter)` on
-/// one shared byte counter, sampled every 250 ms for the live graph. Returns
-/// the workers' results (a panicked worker is left out) and the (seconds,
-/// total bytes) points up to `duration`, for `trimmed_bps`.
-fn run_phase<T: Send>(
-    phase: Phase,
-    workers: usize,
+/// Runs `work` while sampling the live counters of `series` every 250 ms for
+/// the graph. Returns its result (`None` if it panicked) and, per series, the
+/// (seconds, total bytes) points up to `duration`, for `trimmed_bps`.
+fn sampled<T: Send>(
+    series: &[(Phase, &AtomicU64)],
     duration: Duration,
     tx: &Sender<Event>,
-    work: impl Fn(Instant, &AtomicU64) -> T + Sync,
-) -> (Vec<T>, Vec<(f64, u64)>) {
-    let counter = AtomicU64::new(0);
+    work: impl FnOnce() -> T + Send,
+) -> (Option<T>, Vec<Vec<(f64, u64)>>) {
     let start = Instant::now();
-    let deadline = start + duration;
-    let mut points = vec![(0.0, 0)];
-    let results = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| s.spawn(|| work(deadline, &counter)))
-            .collect();
+    let mut points: Vec<Vec<(f64, u64)>> = series.iter().map(|_| vec![(0.0, 0)]).collect();
+    let result = std::thread::scope(|s| {
+        let handle = s.spawn(work);
         let mut next = start + SAMPLE_EVERY;
         // Stops at the first point at or past the deadline: an iperf3 test
         // still exchanges results after it, with no data moving.
         let mut sampling = true;
-        while !handles.iter().all(|h| h.is_finished()) {
+        while !handle.is_finished() {
             std::thread::sleep(POLL);
             if !sampling || Instant::now() < next {
                 continue;
             }
             next += SAMPLE_EVERY;
             let t = start.elapsed().as_secs_f64();
-            let total = counter.load(Ordering::Relaxed);
-            let (t0, b0) = points[points.len() - 1];
-            points.push((t, total));
-            // Nothing to draw before the first bytes (e.g. a busy server).
-            if total > 0 {
-                let bps = total.saturating_sub(b0) as f64 * 8.0 / (t - t0);
-                send(tx, SpeedEvent::Sample { phase, t, bps });
+            for (&(phase, counter), pts) in series.iter().zip(&mut points) {
+                let total = counter.load(Ordering::Relaxed);
+                let (t0, b0) = pts[pts.len() - 1];
+                pts.push((t, total));
+                // Nothing to draw before the first bytes (e.g. a busy server).
+                if total > 0 {
+                    let bps = total.saturating_sub(b0) as f64 * 8.0 / (t - t0);
+                    send(tx, SpeedEvent::Sample { phase, t, bps });
+                }
             }
             sampling = t < duration.as_secs_f64();
         }
         if sampling {
-            // The workers ended before the next point: count their last bytes.
-            points.push((
-                start.elapsed().as_secs_f64(),
-                counter.load(Ordering::Relaxed),
-            ));
+            // The test ended before the next point: count its last bytes.
+            let t = start.elapsed().as_secs_f64();
+            for (&(_, counter), pts) in series.iter().zip(&mut points) {
+                pts.push((t, counter.load(Ordering::Relaxed)));
+            }
         }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        handle.join().ok()
     });
-    (results, points)
+    (result, points)
 }
 
 /// Median and jitter of TCP connects to `addr`; one failed connect (5 s)
@@ -357,23 +432,89 @@ fn connect_latency(addr: SocketAddr) -> Option<Latency> {
     latency_stats(&times)
 }
 
-/// One iperf3 run in the live graph's `phase`. `run_test`'s partial count
-/// after a stop is dropped.
+/// Latency while a test loads the line (a full queue on the way shows up
+/// here, not in the idle latency): a TCP connect to the server every 250 ms
+/// after the first second, until `done`.
+fn loaded_latency(addr: SocketAddr, done: &AtomicBool) -> Option<Latency> {
+    let start = Instant::now();
+    let mut times = Vec::new();
+    while !done.load(Ordering::Relaxed) {
+        let t = Instant::now();
+        if start.elapsed().as_secs_f64() >= RAMP_S {
+            times.extend(iperf::connect_times(addr, 1));
+        }
+        std::thread::sleep(LOAD_PROBE_EVERY.saturating_sub(t.elapsed()));
+    }
+    latency_stats(&times)
+}
+
+/// An iperf3 run, each direction's graph points (download first) and the
+/// latency under load.
+type RunResult = (
+    Result<iperf::Outcome, IperfError>,
+    Vec<Vec<(f64, u64)>>,
+    Option<Latency>,
+);
+
+/// One iperf3 run in the live graph, with the latency probed meanwhile.
+/// The caller drops a partial count after a stop.
 fn iperf_run(
-    phase: Phase,
+    mode: Mode,
     addr: SocketAddr,
     p: &SpeedParams,
     stop: &AtomicBool,
     tx: &Sender<Event>,
-) -> (Result<u64, IperfError>, Vec<(f64, u64)>) {
-    let reverse = phase == Phase::Download;
-    let (mut results, points) = run_phase(phase, 1, p.duration, tx, |_, counter| {
-        iperf::run_test(addr, reverse, p.streams, p.duration, stop, counter)
-    });
-    let result = results
-        .pop()
-        .unwrap_or_else(|| Err(IperfError::Failed("test thread panicked".to_string())));
-    (result, points)
+) -> RunResult {
+    let spec = iperf::Spec {
+        mode,
+        streams: p.streams,
+        duration: p.duration,
+        udp_bps: p.udp_mbps.map(|m| u64::from(m) * 1_000_000),
+    };
+    let live = iperf::Live::default();
+    let download = (Phase::Download, &live.received);
+    let upload = (Phase::Upload, &live.sent);
+    let series = match mode {
+        Mode::Download => vec![download],
+        Mode::Upload => vec![upload],
+        Mode::Both => vec![download, upload],
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let prober = s.spawn(|| loaded_latency(addr, &done));
+        let (result, points) = sampled(&series, p.duration, tx, || {
+            iperf::run_test(addr, &spec, stop, &live)
+        });
+        done.store(true, Ordering::Relaxed);
+        let loaded = prober.join().ok().flatten();
+        let result =
+            result.unwrap_or_else(|| Err(IperfError::Failed("test thread panicked".to_string())));
+        (result, points, loaded)
+    })
+}
+
+/// The download's figures: TCP leaves out the ramp-up (`points`), UDP counts
+/// what arrived over the test time.
+fn download_part(
+    o: &iperf::Outcome,
+    points: &[(f64, u64)],
+    p: &SpeedParams,
+) -> Result<Part, String> {
+    let m = o.download.as_ref().ok_or("no download in the results")?;
+    let bps = match m.udp {
+        Some(_) => m.bytes as f64 * 8.0 / p.duration.as_secs_f64(),
+        None => trimmed_bps(points, RAMP_S).ok_or("too short to measure")?,
+    };
+    Ok(Part { bps, udp: m.udp })
+}
+
+/// The upload's figures: the server's count over the test time.
+fn upload_part(o: &iperf::Outcome, p: &SpeedParams) -> Result<Part, String> {
+    let m = o.upload.as_ref().ok_or("no upload in the results")?;
+    Ok(Part {
+        bps: m.bytes as f64 * 8.0 / p.duration.as_secs_f64(),
+        udp: m.udp,
+    })
 }
 
 /// `host:port`, with an IPv6 host in brackets.
@@ -389,6 +530,9 @@ fn iperf_error(host: &str, port: u16, e: IperfError) -> String {
     let at = host_port(host, port);
     match e {
         IperfError::Busy => format!("{at} is busy"),
+        IperfError::UdpBlocked => {
+            format!("{at}: no UDP reply from the server (UDP blocked on the way?)")
+        }
         IperfError::Failed(e) => format!("{at}: {e}"),
     }
 }
@@ -404,10 +548,11 @@ fn iperf_test(
 }
 
 /// A public server (`auto`: Auto or one chosen host) tries the candidates in
-/// turn until one takes the download. A busy server, or one that fails during
-/// the test (a busy server may just reset the connection), moves on to the
-/// next port; a host that cannot be resolved or reached is skipped with all
-/// its ports. A custom server stops at its first error.
+/// turn until one takes the first run (the download, or both directions at
+/// once). A busy server, or one that fails during the test (a busy server
+/// may just reset the connection), moves on to the next port; a host that
+/// cannot be resolved or reached is skipped with all its ports. A custom
+/// server stops at its first error.
 fn iperf_test_on(
     candidates: &[(String, u16)],
     auto: bool,
@@ -415,9 +560,16 @@ fn iperf_test_on(
     stop: &AtomicBool,
     tx: &Sender<Event>,
 ) -> Result<SpeedResult, String> {
-    let stopped_err = || Err(STOPPED.to_string());
+    fn stopped_err<T>() -> Result<T, String> {
+        Err(STOPPED.to_string())
+    }
+    let (first_mode, first_label) = if p.bidir {
+        (Mode::Both, "Download and upload with")
+    } else {
+        (Mode::Download, "Download from")
+    };
 
-    // Latency then download, on the first candidate that takes the test.
+    // Latency then the first run, on the first candidate that takes it.
     let mut last_error = String::new();
     let mut any_busy = false;
     let mut dead_hosts: Vec<&str> = Vec::new();
@@ -451,13 +603,17 @@ fn iperf_test_on(
             dead_hosts.push(host);
             continue;
         };
-        status(tx, format!("Download from {at}…"));
-        let (result, points) = iperf_run(Phase::Download, addr, p, stop, tx);
-        let download = match result {
+        status(tx, format!("{first_label} {at}…"));
+        let (result, points, loaded) = iperf_run(first_mode, addr, p, stop, tx);
+        let first = match result {
             _ if stopped(stop) => stopped_err(),
-            Ok(_) => trimmed_bps(&points, RAMP_S).ok_or_else(|| "too short to measure".to_string()),
+            Ok(outcome) => Ok((outcome, points)),
             Err(e) => {
                 any_busy |= matches!(e, IperfError::Busy);
+                // Another port of the same host would not get through either.
+                if matches!(e, IperfError::UdpBlocked) {
+                    dead_hosts.push(host);
+                }
                 last_error = iperf_error(host, *port, e);
                 if auto {
                     continue;
@@ -465,10 +621,10 @@ fn iperf_test_on(
                 Err(last_error.clone())
             }
         };
-        chosen = Some((host, ip, *port, latency, download));
+        chosen = Some((host, ip, *port, latency, first, loaded));
         break;
     }
-    let Some((host, ip, port, latency, download)) = chosen else {
+    let Some((host, ip, port, latency, first, loaded)) = chosen else {
         if stopped(stop) {
             return Err(STOPPED.to_string());
         }
@@ -481,33 +637,51 @@ fn iperf_test_on(
     };
     let server = host_port(host, port);
     send(tx, SpeedEvent::Server(server.clone()));
+    let first = first.as_ref().map_err(Clone::clone);
+    let download = first
+        .clone()
+        .and_then(|(o, points)| download_part(o, &points[0], p));
 
-    // Upload on the same server; Auto falls back to the host's other ports.
-    let ports = std::iter::once(port).chain(
-        candidates
-            .iter()
-            .filter(|(h, p)| h == host && *p != port)
-            .map(|(_, p)| *p),
-    );
-    let mut upload = stopped_err();
-    for port in ports {
-        if stopped(stop) {
-            upload = stopped_err();
-            break;
+    let (upload, upload_loaded) = if p.bidir {
+        (first.and_then(|(o, _)| upload_part(o, p)), loaded)
+    } else {
+        // Upload on the same server; Auto falls back to the host's other ports.
+        let ports = std::iter::once(port).chain(
+            candidates
+                .iter()
+                .filter(|(h, p)| h == host && *p != port)
+                .map(|(_, p)| *p),
+        );
+        let mut upload = stopped_err();
+        let mut upload_loaded = None;
+        for port in ports {
+            if stopped(stop) {
+                upload = stopped_err();
+                break;
+            }
+            status(tx, format!("Upload to {}…", host_port(host, port)));
+            let (result, _, l) = iperf_run(Mode::Upload, SocketAddr::new(ip, port), p, stop, tx);
+            upload = match result {
+                _ if stopped(stop) => stopped_err(),
+                Ok(outcome) => upload_part(&outcome, p),
+                Err(e) => Err(iperf_error(host, port, e)),
+            };
+            upload_loaded = l;
+            if upload.is_ok() || stopped(stop) || !auto {
+                break;
+            }
         }
-        status(tx, format!("Upload to {}…", host_port(host, port)));
-        let (result, _) = iperf_run(Phase::Upload, SocketAddr::new(ip, port), p, stop, tx);
-        upload = match result {
-            _ if stopped(stop) => stopped_err(),
-            // The server's count over the test time (no ramp-up trim).
-            Ok(bytes) => Ok(bytes as f64 * 8.0 / p.duration.as_secs_f64()),
-            Err(e) => Err(iperf_error(host, port, e)),
-        };
-        if upload.is_ok() || stopped(stop) || !auto {
-            break;
-        }
-    }
-    finish(tx, server, latency, download, upload)
+        (upload, upload_loaded)
+    };
+    finish(
+        tx,
+        server,
+        p,
+        latency,
+        download,
+        upload,
+        [loaded, upload_loaded],
+    )
 }
 
 #[cfg(test)]
@@ -559,7 +733,47 @@ mod tests {
             server,
             streams,
             duration: Duration::from_secs(secs),
+            udp_mbps: None,
+            bidir: false,
         }
+    }
+
+    /// The whole flow, UDP both at once, against our own server: both
+    /// directions with their loss, the latency under load, the CSV row.
+    #[test]
+    fn a_udp_test_both_at_once_reports_everything() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        {
+            let stop = server_stop.clone();
+            std::thread::spawn(move || iperf::serve(listener, &stop, &|_| {}));
+        }
+        let dir = log_dir("udp_bidir");
+        let (tx, rx) = mpsc::channel();
+        let p = SpeedParams {
+            udp_mbps: Some(20),
+            bidir: true,
+            ..params(custom(addr), 2, 2)
+        };
+        let session = start_unchecked(p, dir.to_str().unwrap(), tx).unwrap();
+        let r = wait_done(&rx, Duration::from_secs(20)).unwrap();
+        server_stop.store(true, Ordering::Relaxed);
+        assert_eq!(r.test, "UDP 20 Mbit/s, both at once");
+        for (bps, udp, loaded) in [
+            (r.download_bps, r.download_udp, r.download_latency),
+            (r.upload_bps, r.upload_udp, r.upload_latency),
+        ] {
+            let mbps = bps.unwrap() / 1e6;
+            assert!((10.0..30.0).contains(&mbps), "{mbps}");
+            assert!(udp.unwrap().loss_pct() < 5.0);
+            assert!(loaded.is_some());
+        }
+        let csv = std::fs::read_to_string(&session.log_file).unwrap();
+        let row = csv.lines().nth(1).unwrap();
+        assert!(row.contains(";UDP 20 Mbit/s, both at once;"), "{row}");
+        assert_eq!(row.split(';').count(), 13);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn custom(addr: SocketAddr) -> Server {
@@ -700,19 +914,24 @@ mod tests {
 
     /// A full test through `start` (5 s per direction). Needs the internet:
     /// `cargo test --release -- --ignored real_speedtest --nocapture`
-    fn real(server: Server, streams: u8, name: &str) {
+    fn real(p: SpeedParams, name: &str) {
         let dir = log_dir(name);
         let (tx, rx) = mpsc::channel();
-        let _session = start(params(server, streams, 5), dir.to_str().unwrap(), tx).unwrap();
+        let _session = start(p, dir.to_str().unwrap(), tx).unwrap();
         let r = wait_done(&rx, Duration::from_secs(180)).unwrap();
         let mbps = |b: Option<f64>| b.map_or("-".into(), |b| format!("{:.1}", b / 1e6));
         println!(
-            "{name} {}: down {} Mbit/s, up {} Mbit/s, latency {:?} jitter {:?}",
+            "{name} {} [{}]: down {} Mbit/s, up {} Mbit/s, latency {:?} jitter {:?}, under load {:?} / {:?}, udp {:?} / {:?}",
             r.server,
+            r.test,
             mbps(r.download_bps),
             mbps(r.upload_bps),
             r.latency.map(|l| l.median),
             r.latency.map(|l| l.jitter),
+            r.download_latency.map(|l| l.median),
+            r.upload_latency.map(|l| l.median),
+            r.download_udp,
+            r.upload_udp,
         );
         assert!(r.download_bps.is_some() && r.upload_bps.is_some() && r.latency.is_some());
         let _ = std::fs::remove_dir_all(&dir);
@@ -721,12 +940,23 @@ mod tests {
     #[test]
     #[ignore = "needs network access"]
     fn real_speedtest_iperf() {
-        real(Server::Auto, 4, "iperf");
+        real(params(Server::Auto, 4, 5), "iperf");
     }
 
     #[test]
     #[ignore = "needs network access"]
     fn real_speedtest_one_public_server() {
-        real(Server::Public("iperf3.moji.fr"), 4, "moji");
+        real(params(Server::Public("iperf3.moji.fr"), 4, 5), "moji");
+    }
+
+    #[test]
+    #[ignore = "needs network access"]
+    fn real_speedtest_udp_both_at_once() {
+        let p = SpeedParams {
+            udp_mbps: Some(50),
+            bidir: true,
+            ..params(Server::Auto, 4, 5)
+        };
+        real(p, "udp-both");
     }
 }

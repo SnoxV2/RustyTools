@@ -30,6 +30,11 @@ pub struct AppConfig {
     pub speed_streams: u8,
     /// Per direction.
     pub speed_duration_s: u8,
+    pub speed_udp: bool,
+    /// UDP target rate, Mbit/s.
+    pub speed_udp_mbps: u32,
+    /// Download and upload at the same time.
+    pub speed_bidir: bool,
     /// Server mode.
     pub speed_server_port: u16,
 }
@@ -59,6 +64,9 @@ impl Default for AppConfig {
             speed_iperf_server: String::new(),
             speed_streams: 4,
             speed_duration_s: 10,
+            speed_udp: false,
+            speed_udp_mbps: 100,
+            speed_bidir: false,
             speed_server_port: crate::speedtest::IPERF_PORT,
         }
     }

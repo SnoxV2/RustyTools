@@ -8,8 +8,8 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use super::{error_label, fmt_ms_opt, log_files_ui, run_button, Shared};
 use crate::speedtest::{
-    self, Phase, Server, ServerSession, SpeedEvent, SpeedParams, SpeedResult, SpeedSession,
-    DURATION_S, FR_SERVERS, STREAMS,
+    self, Latency, Phase, Server, ServerSession, SpeedEvent, SpeedParams, SpeedResult,
+    SpeedSession, UdpStats, DURATION_S, FR_SERVERS, STREAMS, UDP_MBPS,
 };
 use crate::{theme, util};
 
@@ -113,6 +113,8 @@ impl SpeedTab {
             server,
             streams: cfg.speed_streams,
             duration: Duration::from_secs(cfg.speed_duration_s.into()),
+            udp_mbps: cfg.speed_udp.then_some(cfg.speed_udp_mbps),
+            bidir: cfg.speed_bidir,
         };
         match speedtest::start(params, &cfg.log_dir, shared.tx.clone()) {
             Ok(session) => {
@@ -147,7 +149,8 @@ impl SpeedTab {
         egui::CentralPanel::default()
             .frame(crate::theme::central_frame())
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
+                // Both ways: the history table is wider than a narrow window.
+                egui::ScrollArea::both()
                     .id_salt("speed_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.results(ui, running));
@@ -226,7 +229,42 @@ impl SpeedTab {
                     )
                     .changed();
                 ui.end_row();
+                ui.label("Protocol:");
+                ui.add_enabled_ui(!running, |ui| {
+                    ui.horizontal(|ui| {
+                        changed |= ui.radio_value(&mut cfg.speed_udp, false, "TCP").changed();
+                        changed |= ui.radio_value(&mut cfg.speed_udp, true, "UDP").changed();
+                    });
+                });
+                ui.end_row();
+                if cfg.speed_udp {
+                    ui.label("UDP rate (Mbit/s):");
+                    changed |= ui
+                        .add_enabled(
+                            !running,
+                            egui::DragValue::new(&mut cfg.speed_udp_mbps).range(UDP_MBPS),
+                        )
+                        .on_hover_text("Total per direction, split over the streams")
+                        .changed();
+                    ui.end_row();
+                }
             });
+        changed |= ui
+            .add_enabled(
+                !running,
+                egui::Checkbox::new(&mut cfg.speed_bidir, "Download and upload at once"),
+            )
+            .on_hover_text(
+                "Both directions in a single run (iperf3 --bidir): shows a link \
+                 or a router that cannot do both at full speed.",
+            )
+            .changed();
+        if cfg.speed_udp {
+            ui.weak(
+                "UDP sends at a fixed rate and measures loss and jitter. Public \
+                 servers often block it: best between two RustyTools.",
+            );
+        }
         if changed {
             shared.config_changed();
         }
@@ -452,13 +490,15 @@ fn result_card(ui: &mut egui::Ui, r: &SpeedResult) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let values = |ui: &mut egui::Ui| {
-            big_value(ui, "↓ Download", fmt_mbps(r.download_bps));
-            big_value(ui, "↑ Upload", fmt_mbps(r.upload_bps));
-            big_value(ui, "Latency", fmt_latency(r));
+            let down = details(r.latency, r.download_latency, r.download_udp);
+            big_value(ui, "↓ Download", fmt_mbps(r.download_bps), &down);
+            let up = details(r.latency, r.upload_latency, r.upload_udp);
+            big_value(ui, "↑ Upload", fmt_mbps(r.upload_bps), &up);
+            big_value(ui, "Latency (idle)", fmt_latency(r.latency), &[]);
         };
         // Side by side when there is room, stacked in a narrow window.
         if ui.available_width() > 560.0 {
-            ui.horizontal(|ui| {
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 36.0;
                 values(ui);
             });
@@ -466,11 +506,52 @@ fn result_card(ui: &mut egui::Ui, r: &SpeedResult) {
             values(ui);
         }
         ui.add_space(6.0);
-        ui.weak(format!("Server: {}", r.server));
+        ui.weak(format!("{} — server: {}", r.test, r.server));
     });
 }
 
-fn big_value(ui: &mut egui::Ui, label: &str, value: String) {
+/// The small lines under a direction: its latency under load and its UDP
+/// figures, in the warning color when they point at a problem.
+fn details(
+    idle: Option<Latency>,
+    loaded: Option<Latency>,
+    udp: Option<UdpStats>,
+) -> Vec<(String, egui::Color32)> {
+    let mut out = Vec::new();
+    if let Some(l) = loaded {
+        let mut text = format!("under load {}", fmt_ms_opt(Some(l.median)));
+        let mut color = theme::TEXT_MUTED;
+        if let Some(i) = idle {
+            let extra = l.median.as_secs_f64() * 1000.0 - i.median.as_secs_f64() * 1000.0;
+            text += &format!(" ({extra:+.0} ms)");
+            // A queue filling up on the way (bufferbloat) is felt from about here.
+            if extra >= 30.0 {
+                color = theme::WARN;
+            }
+        }
+        out.push((text, color));
+    }
+    if let Some(u) = udp {
+        let mut text = format!(
+            "loss {:.2}% · jitter {:.2} ms",
+            u.loss_pct(),
+            u.jitter.as_secs_f64() * 1000.0
+        );
+        if let Some(n) = u.out_of_order.filter(|&n| n > 0) {
+            text += &format!(" · {n} out of order");
+        }
+        // Voice and video suffer from about 1% loss.
+        let color = if u.loss_pct() >= 1.0 {
+            theme::WARN
+        } else {
+            theme::TEXT_MUTED
+        };
+        out.push((text, color));
+    }
+    out
+}
+
+fn big_value(ui: &mut egui::Ui, label: &str, value: String, details: &[(String, egui::Color32)]) {
     ui.vertical(|ui| {
         ui.add(egui::Label::new(egui::RichText::new(label).color(theme::TEXT_MUTED)).extend());
         ui.add(
@@ -482,6 +563,9 @@ fn big_value(ui: &mut egui::Ui, label: &str, value: String) {
             )
             .extend(),
         );
+        for (text, color) in details {
+            ui.add(egui::Label::new(egui::RichText::new(text).color(*color)).extend());
+        }
     });
 }
 
@@ -495,8 +579,8 @@ fn fmt_mbps(bps: Option<f64>) -> String {
 }
 
 /// "12.3 ms ±1.4", or "—".
-fn fmt_latency(r: &SpeedResult) -> String {
-    match r.latency {
+fn fmt_latency(l: Option<Latency>) -> String {
+    match l {
         None => "—".to_string(),
         Some(l) => format!(
             "{} ±{:.1}",
@@ -506,22 +590,46 @@ fn fmt_latency(r: &SpeedResult) -> String {
     }
 }
 
+/// A direction in the history: its speed, and its UDP loss.
+fn fmt_direction(bps: Option<f64>, udp: Option<UdpStats>) -> String {
+    match (bps, udp) {
+        (Some(_), Some(u)) => format!("{} ({:.2}% loss)", fmt_mbps(bps), u.loss_pct()),
+        _ => fmt_mbps(bps),
+    }
+}
+
 fn history_table(ui: &mut egui::Ui, rows: &[HistoryRow]) {
     egui::Grid::new("speed_history")
         .striped(true)
         .min_col_width(60.0)
         .spacing(egui::vec2(16.0, 5.0))
         .show(ui, |ui| {
-            for header in ["Time", "Server", "↓", "↑", "Latency"] {
+            for header in [
+                "Time",
+                "Server",
+                "Test",
+                "↓",
+                "↑",
+                "Latency",
+                "Under load ↓ / ↑",
+            ] {
                 ui.strong(header);
             }
             ui.end_row();
             for row in rows {
+                let r = &row.result;
                 ui.label(&row.time);
-                ui.weak(&row.result.server);
-                ui.label(fmt_mbps(row.result.download_bps));
-                ui.label(fmt_mbps(row.result.upload_bps));
-                ui.label(fmt_latency(&row.result));
+                ui.weak(&r.server);
+                ui.weak(&r.test);
+                ui.label(fmt_direction(r.download_bps, r.download_udp));
+                ui.label(fmt_direction(r.upload_bps, r.upload_udp));
+                ui.label(fmt_latency(r.latency));
+                let ms = |l: Option<Latency>| fmt_ms_opt(l.map(|l| l.median));
+                ui.label(format!(
+                    "{} / {}",
+                    ms(r.download_latency),
+                    ms(r.upload_latency)
+                ));
                 ui.end_row();
             }
         });
