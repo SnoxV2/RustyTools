@@ -12,7 +12,7 @@ egui) for **Windows, macOS and Linux**.
 | 📡 **Ping** | Several targets at once, live stats (loss, RTT, jitter) and latency graph. Packet size and Don't Fragment for MTU tests. |
 | 🗺 **Traceroute** | MTR-style: every hop probed live (loss, latency, jitter), path re-checked every 60 s, ICMP rate-limiting flagged. |
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
-| 🚀 **Speedtest** | Download, upload and latency with iperf3: public French servers or your own. |
+| 🚀 **Speedtest** | Download, upload and latency with iperf3: public French servers or your own. Server mode tests between two PCs running RustyTools, nothing else to install. |
 | 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
@@ -65,7 +65,9 @@ and `cargo test` on all three systems.
   (changeable in Settings). Settings can also delete them, or remove every
   file RustyTools wrote and quit.
 - **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
-  default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240.
+  default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
+  mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop
+  it when you are done.
 - **Privacy**: no telemetry, no update check; nothing is sent unless you start
   a test.
 

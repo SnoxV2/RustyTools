@@ -470,7 +470,7 @@ impl RustyToolsApp {
         self.ping.is_running()
             || self.trace.is_running()
             || self.mtu.is_running()
-            || self.speed.is_running()
+            || self.speed.is_busy()
             || self.dns.is_busy()
             || self.arp.is_busy()
             || self.packet.is_running()

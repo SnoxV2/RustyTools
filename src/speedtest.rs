@@ -81,6 +81,41 @@ pub enum SpeedEvent {
         bps: f64,
     },
     Done(Result<SpeedResult, String>),
+    /// Server mode: one line per test served.
+    Served(String),
+}
+
+/// iperf3's port, and the default of a custom server.
+pub const IPERF_PORT: u16 = iperf::DEFAULT_PORT;
+
+pub struct ServerSession {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl ServerSession {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.handle.is_finished()
+    }
+}
+
+/// Server mode: serves iperf3 tests on `port` (IPv4, all interfaces) in a
+/// background thread, until stopped.
+pub fn start_server(port: u16, tx: Sender<Event>) -> Result<ServerSession, String> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+        .map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            iperf::serve(listener, &stop, &|line| send(&tx, SpeedEvent::Served(line)));
+        })
+    };
+    Ok(ServerSession { stop, handle })
 }
 
 /// Seconds of TCP ramp-up left out of a throughput measurement.

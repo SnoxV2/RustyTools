@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub speed_streams: u8,
     /// Per direction.
     pub speed_duration_s: u8,
+    /// Server mode.
+    pub speed_server_port: u16,
 }
 
 impl Default for AppConfig {
@@ -57,6 +59,7 @@ impl Default for AppConfig {
             speed_iperf_server: String::new(),
             speed_streams: 4,
             speed_duration_s: 10,
+            speed_server_port: crate::speedtest::IPERF_PORT,
         }
     }
 }

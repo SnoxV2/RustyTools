@@ -9,6 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::Server;
 
+mod server;
+pub(super) use server::serve;
+
 /// Public French servers: operator, host and the port range they listen on.
 pub const FR_SERVERS: &[(&str, &str, u16, u16)] = &[
     ("Scaleway", "ping.online.net", 5200, 5209),

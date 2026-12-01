@@ -7,8 +7,8 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use super::{error_label, fmt_ms_opt, log_files_ui, run_button, Shared};
 use crate::speedtest::{
-    self, Phase, Server, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S,
-    FR_SERVERS, STREAMS,
+    self, Phase, Server, ServerSession, SpeedEvent, SpeedParams, SpeedResult, SpeedSession,
+    DURATION_S, FR_SERVERS, STREAMS,
 };
 use crate::{theme, util};
 
@@ -32,11 +32,25 @@ pub(super) struct SpeedTab {
     result: Option<Result<SpeedResult, String>>,
     history: Vec<HistoryRow>,
     error: Option<String>,
+    /// Server mode, with the addresses to give the other PC and one line per test served.
+    server: Option<ServerSession>,
+    server_addrs: Vec<String>,
+    served: Vec<String>,
+    server_error: Option<String>,
 }
 
 impl SpeedTab {
     pub(super) fn is_running(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.is_running())
+    }
+
+    fn server_running(&self) -> bool {
+        self.server.as_ref().is_some_and(|s| s.is_running())
+    }
+
+    /// A test or the server is running.
+    pub(super) fn is_busy(&self) -> bool {
+        self.is_running() || self.server_running()
     }
 
     pub(super) fn on_event(&mut self, ev: SpeedEvent) {
@@ -71,6 +85,11 @@ impl SpeedTab {
                     );
                 }
                 self.result = Some(result);
+            }
+            SpeedEvent::Served(line) => {
+                self.served
+                    .insert(0, format!("{}  {line}", util::now_str()));
+                self.served.truncate(20);
             }
         }
     }
@@ -112,7 +131,14 @@ impl SpeedTab {
             .resizable(true)
             .default_width(290.0)
             .width_range(190.0..=440.0)
-            .show(ctx, |ui| self.side_panel(ui, shared, running));
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("speed_side_scroll")
+                    .show(ui, |ui| {
+                        self.side_panel(ui, shared, running);
+                        self.server_ui(ui, shared);
+                    });
+            });
 
         egui::CentralPanel::default()
             .frame(crate::theme::central_frame())
@@ -228,6 +254,68 @@ impl SpeedTab {
         shared.delete_logs_ui(ui, "speedtest", !running);
         if let Some(session) = &self.session {
             log_files_ui(ui, std::slice::from_ref(&session.log_file));
+        }
+    }
+
+    /// Server mode: lets another PC test its speed to this one.
+    fn server_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        let running = self.server_running();
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.strong("Server mode");
+        ui.weak(
+            "Lets another PC with RustyTools (or any iperf3 client) measure its \
+             speed to this one.",
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Port:");
+            let port = egui::DragValue::new(&mut shared.config.speed_server_port).range(1..=65535);
+            if ui.add_enabled(!running, port).changed() {
+                shared.config_changed();
+            }
+        });
+        ui.add_space(6.0);
+        if run_button(ui, running, "▶ Start server") {
+            if let (true, Some(server)) = (running, &self.server) {
+                server.stop();
+            } else {
+                let port = shared.config.speed_server_port;
+                match speedtest::start_server(port, shared.tx.clone()) {
+                    Ok(server) => {
+                        self.server = Some(server);
+                        self.server_error = None;
+                        self.server_addrs = local_ipv4()
+                            .into_iter()
+                            .map(|(ip, name)| match port {
+                                speedtest::IPERF_PORT => format!("{ip}  ({name})"),
+                                _ => format!("{ip}:{port}  ({name})"),
+                            })
+                            .collect();
+                    }
+                    Err(e) => self.server_error = Some(e),
+                }
+            }
+        }
+        error_label(ui, self.server_error.as_deref());
+        if running {
+            ui.add_space(6.0);
+            ui.label("On the other PC, choose \"Custom server…\" and enter:");
+            if self.server_addrs.is_empty() {
+                ui.weak("(no network address found)");
+            }
+            for addr in &self.server_addrs {
+                ui.monospace(addr);
+            }
+            ui.add_space(4.0);
+            ui.weak(
+                "If Windows asks, allow RustyTools through the firewall, or the \
+                 other PC cannot connect.",
+            );
+        }
+        for line in &self.served {
+            ui.weak(line);
         }
     }
 
@@ -374,4 +462,22 @@ fn history_table(ui: &mut egui::Ui, rows: &[HistoryRow]) {
                 ui.end_row();
             }
         });
+}
+
+/// This PC's IPv4 addresses that another PC can reach, with the interface name.
+fn local_ipv4() -> Vec<(std::net::Ipv4Addr, String)> {
+    let mut out = Vec::new();
+    for itf in netdev::get_interfaces() {
+        if !itf.is_up() || itf.is_loopback() {
+            continue;
+        }
+        // On Windows `name` is the adapter GUID; the friendly name is "Wi-Fi".
+        let name = itf.friendly_name.as_deref().unwrap_or(&itf.name);
+        for net in &itf.ipv4 {
+            if !net.addr().is_link_local() {
+                out.push((net.addr(), name.to_string()));
+            }
+        }
+    }
+    out
 }
