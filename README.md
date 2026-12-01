@@ -34,10 +34,9 @@ Windows and macOS builds are on the
 [releases page](https://github.com/SnoxV2/RustyTools/releases). Linux: build
 from source.
 
-[Code signing policy](CODE_SIGNING_POLICY.md): Windows signing is being set
-up — free code signing provided by [SignPath.io](https://about.signpath.io),
-certificate by [SignPath Foundation](https://signpath.org). The macOS build is
-not signed: right-click it and choose **Open** the first time.
+The builds are not signed: on Windows, SmartScreen may ask for confirmation
+(**More info**, then **Run anyway**); on macOS, right-click the file and
+choose **Open** the first time.
 
 ## Build
 
