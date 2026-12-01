@@ -1,15 +1,21 @@
 //! Home page: this computer's connection at a glance.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui;
 
 use super::{fmt_ms, Event, Shared};
 use crate::home::{Addressing, HomeReport, DNS_PROBE};
 use crate::theme;
 
+/// Counted from the end of the previous check.
+const REFRESH_EVERY: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub(super) struct HomeTab {
     report: Option<HomeReport>,
     loading: bool,
+    updated: Option<Instant>,
 }
 
 impl HomeTab {
@@ -20,22 +26,31 @@ impl HomeTab {
     pub(super) fn on_report(&mut self, report: HomeReport) {
         self.report = Some(report);
         self.loading = false;
+        self.updated = Some(Instant::now());
     }
 
-    fn refresh(&mut self, shared: &Shared) {
+    fn refresh(&mut self, shared: &Shared, ctx: &egui::Context) {
         if self.loading {
             return;
         }
         self.loading = true;
-        let tx = shared.tx.clone();
+        let (tx, ctx) = (shared.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(Event::Home(HomeReport::gather()));
+            // Nothing else wakes the window to show it.
+            ctx.request_repaint();
         });
     }
 
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
-        if self.report.is_none() {
-            self.refresh(shared);
+        // Only while the page is shown: ui() is not called on other pages.
+        let due = self.updated.map_or(Duration::ZERO, |t| {
+            REFRESH_EVERY.saturating_sub(t.elapsed())
+        });
+        if due.is_zero() {
+            self.refresh(shared, ctx);
+        } else {
+            ctx.request_repaint_after(due);
         }
         egui::CentralPanel::default()
             .frame(theme::central_frame())
@@ -44,13 +59,7 @@ impl HomeTab {
                 ui.horizontal(|ui| {
                     ui.heading("This computer");
                     ui.add_space(12.0);
-                    let refresh = ui.add_enabled(!self.loading, egui::Button::new("🔄 Refresh"));
-                    if refresh.clicked() {
-                        self.refresh(shared);
-                    }
-                    if self.loading {
-                        ui.spinner();
-                    }
+                    ui.weak("updated every 3 s");
                 });
                 ui.add_space(10.0);
                 let Some(r) = &self.report else { return };
