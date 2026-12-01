@@ -5,6 +5,7 @@ use eframe::egui;
 mod app;
 mod arp;
 mod dns;
+mod home;
 #[cfg(unix)]
 mod icmp;
 mod logo;

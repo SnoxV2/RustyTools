@@ -9,6 +9,7 @@ egui) for **Windows, macOS and Linux**.
 
 | Page | What it does |
 |------|--------------|
+| 🏠 **Home** | This computer at a glance: Internet access, name resolution, and the interface in use (IP, MAC, gateway, DNS servers, DHCP or static). |
 | 📡 **Ping** | Several targets at once, live stats (loss, RTT, jitter) and latency graph. Packet size and Don't Fragment for MTU tests. |
 | 🗺 **Traceroute** | MTR-style: every hop probed live (loss, latency, jitter), path re-checked every 60 s, ICMP rate-limiting flagged. |
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
@@ -69,9 +70,11 @@ and `cargo test` on all three systems.
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop
   it when you are done.
-- **Privacy**: no telemetry, no update check; nothing is sent unless you start
-  a test. Public IP sends the address to ipify, 1.1.1.1/8.8.8.8, RIPEstat and
-  RDAP (rdap.org and the registry in charge).
+- **Privacy**: no telemetry, no update check. At startup the Home page opens a
+  TCP connection to 1.1.1.1 (8.8.8.8 if it fails) and resolves
+  one.one.one.one; nothing else is sent unless you start a test. Public IP
+  sends the address to ipify, 1.1.1.1/8.8.8.8, RIPEstat and RDAP (rdap.org
+  and the registry in charge).
 
 ## License
 

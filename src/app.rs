@@ -17,6 +17,7 @@ use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
 mod dns_tab;
+mod home_tab;
 mod mtu_tab;
 mod netconfig_tab;
 mod packet_tab;
@@ -28,6 +29,7 @@ mod trace_tab;
 
 use arp_tab::ArpTab;
 use dns_tab::DnsTab;
+use home_tab::HomeTab;
 use mtu_tab::MtuTab;
 use netconfig_tab::NetTab;
 use packet_tab::PacketTab;
@@ -49,6 +51,7 @@ pub enum Event {
     /// A freshly gathered network configuration report.
     NetConfig(NetReport),
     PublicIp(crate::publicip::PublicIpReport),
+    Home(crate::home::HomeReport),
 }
 
 /// How long the settings must stay unchanged before they are written.
@@ -59,6 +62,7 @@ type NavItem = (Tab, &'static str, &'static str);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    Home,
     Ping,
     Traceroute,
     Mtu,
@@ -403,6 +407,7 @@ pub struct RustyToolsApp {
     tab: Tab,
     rx: Receiver<Event>,
     shared: Shared,
+    home: HomeTab,
     ping: PingTab,
     trace: TraceTab,
     mtu: MtuTab,
@@ -431,7 +436,7 @@ impl RustyToolsApp {
             .load_texture("logo", logo_image, egui::TextureOptions::LINEAR);
         let (tx, rx) = channel();
         Self {
-            tab: Tab::Ping,
+            tab: Tab::Home,
             rx,
             shared: Shared {
                 tx,
@@ -442,6 +447,7 @@ impl RustyToolsApp {
                 delete_confirm: None,
                 logs_message: None,
             },
+            home: HomeTab::default(),
             ping: PingTab::default(),
             trace: TraceTab::default(),
             mtu: MtuTab::default(),
@@ -468,6 +474,7 @@ impl RustyToolsApp {
                 Event::Packet(line) => self.packet.on_line(line),
                 Event::NetConfig(report) => self.net.on_report(report),
                 Event::PublicIp(report) => self.public_ip.on_report(report),
+                Event::Home(report) => self.home.on_report(report),
             }
         }
     }
@@ -483,6 +490,7 @@ impl RustyToolsApp {
             || self.packet.is_running()
             || self.net.is_busy()
             || self.public_ip.is_busy()
+            || self.home.is_busy()
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -510,6 +518,10 @@ impl RustyToolsApp {
             });
         });
         ui.add_space(20.0);
+        if nav_item(ui, self.tab == Tab::Home, "🏠", "Home") {
+            self.tab = Tab::Home;
+        }
+        ui.add_space(14.0);
 
         let groups: [(&str, &[NavItem]); 2] = [
             (
@@ -599,6 +611,7 @@ impl eframe::App for RustyToolsApp {
         let busy = self.busy();
         let shared = &mut self.shared;
         match self.tab {
+            Tab::Home => self.home.ui(ctx, shared),
             Tab::Ping => self.ping.ui(ctx, shared),
             Tab::Traceroute => self.trace.ui(ctx, shared),
             Tab::Mtu => self.mtu.ui(ctx, shared),
