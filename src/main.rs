@@ -5,6 +5,7 @@ use eframe::egui;
 mod app;
 mod arp;
 mod dns;
+mod home;
 #[cfg(unix)]
 mod icmp;
 mod logo;
@@ -12,6 +13,7 @@ mod mtu;
 mod netconfig;
 mod packet;
 mod ping;
+mod publicip;
 mod settings;
 mod speedtest;
 mod theme;

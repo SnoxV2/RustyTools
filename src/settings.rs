@@ -23,13 +23,20 @@ pub struct AppConfig {
     pub mtu_max: u16,
     pub mtu_attempts: u8,
     pub mtu_timeout_s: f32,
-    /// "cloudflare" or "iperf3".
-    pub speed_method: String,
-    /// Empty = Auto (French public servers).
+    /// "" = Auto, a `speedtest::FR_SERVERS` host, or "custom".
+    pub speed_server: String,
+    /// The custom iperf3 server (`host[:port]`).
     pub speed_iperf_server: String,
     pub speed_streams: u8,
     /// Per direction.
     pub speed_duration_s: u8,
+    pub speed_udp: bool,
+    /// UDP target rate, Mbit/s.
+    pub speed_udp_mbps: u32,
+    /// Download and upload at the same time.
+    pub speed_bidir: bool,
+    /// Server mode.
+    pub speed_server_port: u16,
 }
 
 impl Default for AppConfig {
@@ -53,10 +60,14 @@ impl Default for AppConfig {
             mtu_max: 1500,
             mtu_attempts: 3,
             mtu_timeout_s: 1.0,
-            speed_method: "cloudflare".to_string(),
+            speed_server: String::new(),
             speed_iperf_server: String::new(),
             speed_streams: 4,
             speed_duration_s: 10,
+            speed_udp: false,
+            speed_udp_mbps: 100,
+            speed_bidir: false,
+            speed_server_port: crate::speedtest::IPERF_PORT,
         }
     }
 }
@@ -192,8 +203,9 @@ mod tests {
 
     #[test]
     fn old_configs_get_speedtest_defaults() {
-        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.speed_method, "cloudflare");
+        // v1.3.0 saved a `speed_method` field: it must not make the file unreadable.
+        let cfg: AppConfig = serde_json::from_str(r#"{"speed_method": "cloudflare"}"#).unwrap();
+        assert_eq!(cfg.speed_server, "");
         assert_eq!(cfg.speed_iperf_server, "");
         assert_eq!(cfg.speed_streams, 4);
         assert_eq!(cfg.speed_duration_s, 10);

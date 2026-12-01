@@ -2,17 +2,22 @@
 //! public or local iperf3 server and moves data on parallel streams.
 
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Auto FR servers: host and the port range they listen on.
-pub(super) const FR_SERVERS: &[(&str, u16, u16)] = &[
-    ("ping.online.net", 5200, 5209),
-    ("iperf3.moji.fr", 5200, 5240),
-    ("speedtest.milkywan.fr", 9200, 9240),
-    ("paris.bbr.iperf.bytel.fr", 9200, 9240),
+use super::{Server, UdpStats};
+
+mod server;
+pub(super) use server::serve;
+
+/// Public French servers: operator, host and the port range they listen on.
+pub const FR_SERVERS: &[(&str, &str, u16, u16)] = &[
+    ("Scaleway", "ping.online.net", 5200, 5209),
+    ("Moji", "iperf3.moji.fr", 5200, 5240),
+    ("MilkyWan", "speedtest.milkywan.fr", 9200, 9240),
+    ("Bouygues Telecom", "paris.bbr.iperf.bytel.fr", 9200, 9240),
 ];
 pub(super) const DEFAULT_PORT: u16 = 5201;
 
@@ -34,6 +39,8 @@ const COOKIE_SIZE: usize = 37;
 const MAX_JSON: u32 = 1 << 20;
 /// Bytes per write, also the read size given to the server ("len").
 const BLOCK: usize = 128 * 1024;
+/// UDP datagram size: fits a 1500-byte MTU with room for PPPoE or VPN headers.
+const UDP_LEN: usize = 1400;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Control reads: each setup step, and the end exchange after the deadline.
@@ -43,29 +50,30 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often waits check for the end of the test.
 const POLL: Duration = Duration::from_millis(100);
 
+#[derive(Debug)]
 pub(super) enum IperfError {
     /// The server is running another client's test.
     Busy,
+    /// No answer to the UDP hello: UDP is blocked on the way (or by the
+    /// server), whatever its port.
+    UdpBlocked,
     Failed(String),
 }
 
 /// Servers to try: the custom one (`host`, `host:port` or `[v6]:port`), or
-/// for each Auto FR host, three distinct random ports of its range.
-pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, String> {
-    let Some(custom) = custom else {
-        let mut rng = Rng::from_clock();
-        let mut list = Vec::new();
-        for &(host, lo, hi) in FR_SERVERS {
-            let mut ports: Vec<u16> = Vec::new();
-            while ports.len() < 3 {
-                let port = lo + (rng.next() % u64::from(hi - lo + 1)) as u16;
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
-            }
-            list.extend(ports.into_iter().map(|p| (host.to_string(), p)));
+/// distinct random ports of the public host(s): three per host for Auto,
+/// eight for a single chosen host (a busy port is common and quick to skip).
+pub(super) fn candidates(server: &Server) -> Result<Vec<(String, u16)>, String> {
+    let custom = match server {
+        Server::Custom(custom) => custom,
+        Server::Auto | Server::Public(_) => {
+            let hosts: Vec<_> = FR_SERVERS
+                .iter()
+                .filter(|s| !matches!(server, Server::Public(h) if *h != s.1))
+                .collect();
+            let per_host = if hosts.len() == 1 { 8 } else { 3 };
+            return Ok(random_ports(&hosts, per_host));
         }
-        return Ok(list);
     };
 
     let s = custom.trim();
@@ -92,7 +100,7 @@ pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, Str
         }
     };
     if host.is_empty() {
-        return Err("no server given".into());
+        return Err("Enter your iperf3 server (host or host:port).".into());
     }
     let port = match port {
         None => DEFAULT_PORT,
@@ -105,19 +113,97 @@ pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, Str
     Ok(vec![(host.to_string(), port)])
 }
 
-/// Runs one iperf3 TCP test against `addr`: download when `reverse` (the
-/// server sends), else upload. `counter` grows live with the bytes received
-/// (download) or sent (upload). Returns the bytes received by the client
-/// (download) or the bytes the server reports it received (upload).
+/// `per_host` distinct random ports of each host's range, host by host.
+fn random_ports(hosts: &[&(&str, &str, u16, u16)], per_host: usize) -> Vec<(String, u16)> {
+    let mut rng = Rng::from_clock();
+    let mut list = Vec::new();
+    for &&(_, host, lo, hi) in hosts {
+        let mut ports: Vec<u16> = Vec::new();
+        while ports.len() < per_host.min(usize::from(hi - lo) + 1) {
+            let port = lo + (rng.next() % u64::from(hi - lo + 1)) as u16;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        list.extend(ports.into_iter().map(|p| (host.to_string(), p)));
+    }
+    list
+}
+
+/// Which way the data flows, seen from the client.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Mode {
+    Download,
+    Upload,
+    /// Both at once (iperf3 `--bidir`): the first half of the streams
+    /// upload, the second half download.
+    Both,
+}
+
+/// Whether the client sends on stream `i`, with `n` streams per direction.
+fn client_sends(mode: Mode, i: usize, n: usize) -> bool {
+    match mode {
+        Mode::Upload => true,
+        Mode::Download => false,
+        Mode::Both => i < n,
+    }
+}
+
+pub(super) struct Spec {
+    pub mode: Mode,
+    /// Per direction.
+    pub streams: u8,
+    pub duration: Duration,
+    /// UDP at this total rate (bits/s) per direction; `None` = TCP.
+    pub udp_bps: Option<u64>,
+}
+
+/// Live byte counts of a test, for the graph.
+#[derive(Default)]
+pub(super) struct Live {
+    pub sent: AtomicU64,
+    pub received: AtomicU64,
+}
+
+/// One direction: the bytes the receiving side got, and its UDP figures.
+pub(super) struct Measured {
+    pub bytes: u64,
+    pub udp: Option<UdpStats>,
+}
+
+/// The directions the test ran.
+pub(super) struct Outcome {
+    pub download: Option<Measured>,
+    pub upload: Option<Measured>,
+}
+
+/// One stream's figures, as both sides report them in the results message.
+/// A UDP sender's `packets` is the number it sent.
+#[derive(Clone, Copy, Default)]
+struct StreamReport {
+    bytes: u64,
+    packets: u64,
+    lost: u64,
+    out_of_order: Option<u64>,
+    /// Seconds.
+    jitter: f64,
+}
+
+enum Data {
+    Tcp(TcpStream),
+    Udp(UdpSocket),
+}
+
+/// Runs one iperf3 test against `addr`. `live` grows with the bytes sent and
+/// received.
 pub(super) fn run_test(
     addr: SocketAddr,
-    reverse: bool,
-    streams: u8,
-    duration: Duration,
+    spec: &Spec,
     stop: &AtomicBool,
-    counter: &AtomicU64,
-) -> Result<u64, IperfError> {
-    let streams = usize::from(streams.max(1));
+    live: &Live,
+) -> Result<Outcome, IperfError> {
+    let n = usize::from(spec.streams.max(1));
+    let total = if spec.mode == Mode::Both { 2 * n } else { n };
     let cookie = make_cookie();
     let mut ctrl = Control {
         s: connect(addr)?,
@@ -130,34 +216,45 @@ pub(super) fn run_test(
         .write_all(&cookie)
         .map_err(fail("control connection"))?;
     ctrl.expect(PARAM_EXCHANGE)?;
-    write_json(&mut ctrl.s, &params(reverse, streams, duration))
-        .map_err(fail("control connection"))?;
+    write_json(&mut ctrl.s, &params(spec, n)).map_err(fail("control connection"))?;
     ctrl.limit = Instant::now() + CONTROL_TIMEOUT;
     ctrl.expect(CREATE_STREAMS)?;
-    let mut data = Vec::with_capacity(streams);
-    for _ in 0..streams {
-        let mut s = connect(addr)?;
-        s.write_all(&cookie).map_err(fail("data connection"))?;
-        data.push(s);
+    let mut data = Vec::with_capacity(total);
+    for _ in 0..total {
+        data.push(match spec.udp_bps {
+            None => {
+                let mut s = connect(addr)?;
+                s.write_all(&cookie).map_err(fail("data connection"))?;
+                Data::Tcp(s)
+            }
+            Some(_) => Data::Udp(udp_connect(addr)?),
+        });
     }
     ctrl.limit = Instant::now() + CONTROL_TIMEOUT;
     ctrl.expect(TEST_START)?;
     ctrl.expect(TEST_RUNNING)?;
 
+    let rate = spec.udp_bps.map_or(0, |bps| (bps / n as u64).max(1));
     let start = Instant::now();
-    let deadline = start + duration;
+    let deadline = start + spec.duration;
     let ended = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
     let (waited, results) = thread::scope(|sc| {
         let workers: Vec<_> = data
             .iter_mut()
-            .map(|s| {
+            .enumerate()
+            .map(|(i, d)| {
+                let sends = client_sends(spec.mode, i, n);
+                let counter = if sends { &live.sent } else { &live.received };
                 let (ended, failed) = (&ended, &failed);
                 sc.spawn(move || {
-                    let r = if reverse {
-                        receive(s, ended, counter)
-                    } else {
-                        send(s, ended, counter)
+                    let r = match d {
+                        Data::Tcp(s) if sends => send(s, ended, counter).map(tcp_report),
+                        Data::Tcp(s) => receive(s, ended, counter).map(tcp_report),
+                        Data::Udp(s) if sends => s.set_write_timeout(Some(POLL)).and_then(|()| {
+                            udp_send(|b| s.send(b), rate, UDP_LEN, false, ended, counter)
+                        }),
+                        Data::Udp(s) => udp_receive(s, ended, counter),
                     };
                     if r.is_err() {
                         failed.store(true, Ordering::Relaxed);
@@ -168,7 +265,7 @@ pub(super) fn run_test(
             .collect();
         let waited = ctrl.wait_end(deadline, stop, &failed);
         ended.store(true, Ordering::Relaxed);
-        let results: Vec<io::Result<u64>> = workers
+        let results: Vec<io::Result<StreamReport>> = workers
             .into_iter()
             .map(|w| {
                 w.join()
@@ -179,9 +276,9 @@ pub(super) fn run_test(
     });
     let elapsed = start.elapsed().as_secs_f64();
     waited?;
-    let bytes = results
+    let reports = results
         .into_iter()
-        .collect::<io::Result<Vec<u64>>>()
+        .collect::<io::Result<Vec<StreamReport>>>()
         .map_err(fail("data connection"))?;
 
     ctrl.s
@@ -189,35 +286,260 @@ pub(super) fn run_test(
         .map_err(fail("control connection"))?;
     ctrl.limit = Instant::now() + CONTROL_TIMEOUT;
     ctrl.expect(EXCHANGE_RESULTS)?;
-    write_json(&mut ctrl.s, &results_json(&bytes, elapsed)).map_err(fail("control connection"))?;
+    write_json(&mut ctrl.s, &results_json(&reports, elapsed))
+        .map_err(fail("control connection"))?;
     let server = ctrl.server_json()?;
     ctrl.expect(DISPLAY_RESULTS)?;
     // The measurement is complete: a lost goodbye changes nothing.
     let _ = ctrl.s.write_all(&[IPERF_DONE as u8]);
 
-    if reverse {
-        return Ok(bytes.iter().sum());
-    }
-    server_received(&server, streams, bytes.iter().sum())
+    let udp = spec.udp_bps.is_some();
+    // The client's sending (`true`) or receiving streams.
+    let streams = |sends: bool| (0..total).filter(move |&i| client_sends(spec.mode, i, n) == sends);
+    let download = (spec.mode != Mode::Upload).then(|| {
+        let mine: Vec<StreamReport> = streams(false).map(|i| reports[i]).collect();
+        Measured {
+            bytes: mine.iter().map(|r| r.bytes).sum(),
+            udp: udp.then(|| udp_stats(&mine)),
+        }
+    });
+    let upload = match spec.mode {
+        Mode::Download => None,
+        _ => {
+            let ids: Vec<usize> = streams(true).map(stream_id).collect();
+            let sent = streams(true).map(|i| reports[i].bytes).sum();
+            Some(server_measured(&server, &ids, sent, udp)?)
+        }
+    };
+    Ok(Outcome { download, upload })
 }
 
-/// The upload's byte count from the server's results: one entry per stream,
-/// a total above 0, capped at what the client sent.
-fn server_received(
-    server: &serde_json::Value,
-    streams: usize,
-    sent: u64,
-) -> Result<u64, IperfError> {
-    let received: Option<f64> = server["streams"]
-        .as_array()
-        .filter(|list| list.len() == streams)
-        .and_then(|list| list.iter().map(|s| s["bytes"].as_f64()).sum());
-    match received {
-        Some(b) if b >= 1.0 => Ok((b as u64).min(sent)),
-        _ => Err(IperfError::Failed(
-            "no byte count in the server's results".into(),
-        )),
+fn tcp_report(bytes: u64) -> StreamReport {
+    StreamReport {
+        bytes,
+        ..Default::default()
     }
+}
+
+/// The receiving side's UDP figures over its streams (mean jitter).
+fn udp_stats(reports: &[StreamReport]) -> UdpStats {
+    let jitter = reports.iter().map(|r| r.jitter).sum::<f64>() / reports.len().max(1) as f64;
+    UdpStats {
+        packets: reports.iter().map(|r| r.packets).sum(),
+        lost: reports.iter().map(|r| r.lost).sum(),
+        out_of_order: reports.iter().map(|r| r.out_of_order).sum(),
+        jitter: Duration::try_from_secs_f64(jitter).unwrap_or_default(),
+    }
+}
+
+/// The upload from the server's results: one entry per sending stream of
+/// the client (`ids`), some bytes in all, capped at what was sent.
+fn server_measured(
+    server: &serde_json::Value,
+    ids: &[usize],
+    sent: u64,
+    udp: bool,
+) -> Result<Measured, IperfError> {
+    let entries: Vec<StreamReport> = server["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s["id"]
+                .as_u64()
+                .is_some_and(|id| ids.contains(&(id as usize)))
+        })
+        .map(|s| StreamReport {
+            bytes: s["bytes"].as_f64().unwrap_or(0.0) as u64,
+            packets: s["packets"].as_u64().unwrap_or(0),
+            lost: s["errors"].as_u64().unwrap_or(0),
+            out_of_order: s["outoforder"].as_u64(),
+            jitter: s["jitter"].as_f64().unwrap_or(0.0),
+        })
+        .collect();
+    let bytes: u64 = entries.iter().map(|r| r.bytes).sum();
+    if entries.len() != ids.len() || bytes == 0 {
+        return Err(IperfError::Failed(
+            "no byte count in the server's results".into(),
+        ));
+    }
+    Ok(Measured {
+        bytes: bytes.min(sent),
+        udp: udp.then(|| udp_stats(&entries)),
+    })
+}
+
+/// A UDP stream to the server: esnet's hello datagram, then its reply.
+fn udp_connect(addr: SocketAddr) -> Result<UdpSocket, IperfError> {
+    let any: SocketAddr = if addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let s = UdpSocket::bind(any).map_err(fail("UDP stream"))?;
+    s.connect(addr).map_err(fail("UDP stream"))?;
+    big_receive_buffer(&s);
+    s.set_read_timeout(Some(CONTROL_TIMEOUT))
+        .map_err(fail("UDP stream"))?;
+    s.send(&UDP_HELLO).map_err(fail("UDP stream"))?;
+    let mut b = [0u8; 4];
+    match s.recv(&mut b) {
+        Ok(4) if is_udp_reply(&b) => Ok(s),
+        Ok(_) => Err(IperfError::Failed("unexpected UDP reply".into())),
+        Err(e) if is_timeout(&e) => Err(IperfError::UdpBlocked),
+        Err(e) => Err(fail("UDP stream")(e)),
+    }
+}
+
+/// A large receive buffer, so this computer does not drop a fast UDP stream
+/// before reading it (it would count as network loss).
+fn big_receive_buffer(s: &UdpSocket) {
+    let _ = socket2::SockRef::from(s).set_recv_buffer_size(4 << 20);
+}
+
+/// Sends numbered, timestamped datagrams of `len` bytes at `rate` bits/s
+/// (0 = as fast as possible) until the end of the test.
+fn udp_send(
+    send: impl Fn(&[u8]) -> io::Result<usize>,
+    rate: u64,
+    len: usize,
+    counters_64: bool,
+    ended: &AtomicBool,
+    counter: &AtomicU64,
+) -> io::Result<StreamReport> {
+    let mut buf = vec![0u8; len.max(16)];
+    let start = Instant::now();
+    let mut report = StreamReport::default();
+    while !ended.load(Ordering::Relaxed) {
+        if rate > 0 && report.bytes as f64 * 8.0 >= rate as f64 * start.elapsed().as_secs_f64() {
+            thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let seq = report.packets + 1;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        buf[0..4].copy_from_slice(&(now.as_secs() as u32).to_be_bytes());
+        buf[4..8].copy_from_slice(&now.subsec_micros().to_be_bytes());
+        if counters_64 {
+            buf[8..16].copy_from_slice(&seq.to_be_bytes());
+        } else {
+            buf[8..12].copy_from_slice(&(seq as u32).to_be_bytes());
+        }
+        match send(&buf) {
+            Ok(n) => {
+                report.packets = seq;
+                report.bytes += n as u64;
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            // A full buffer, or Windows reporting an earlier ICMP error:
+            // the datagram was not sent, try again.
+            Err(e) if is_timeout(&e) || is_icmp_reset(&e) => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(report)
+}
+
+/// Download stream over UDP: the receiver's figures at the end of the test.
+fn udp_receive(s: &UdpSocket, ended: &AtomicBool, counter: &AtomicU64) -> io::Result<StreamReport> {
+    s.set_read_timeout(Some(POLL))?;
+    let mut buf = vec![0u8; 65536];
+    let mut rx = UdpReceiver::default();
+    while !ended.load(Ordering::Relaxed) {
+        match s.recv(&mut buf) {
+            Ok(n) => {
+                rx.datagram(&buf[..n], false);
+                counter.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(e) if is_timeout(&e) || is_icmp_reset(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(rx.report())
+}
+
+/// Receiver-side UDP figures, counted as esnet's iperf3 does: loss from the
+/// gaps in the sequence numbers (a late datagram fills its gap back), and
+/// the RFC 1889 jitter of the transit time.
+#[derive(Default)]
+struct UdpReceiver {
+    report: StreamReport,
+    last_transit: Option<f64>,
+}
+
+impl UdpReceiver {
+    fn datagram(&mut self, buf: &[u8], counters_64: bool) {
+        let r = &mut self.report;
+        r.bytes += buf.len() as u64;
+        let seq = match (counters_64, buf.get(8..16), buf.get(8..12)) {
+            (true, Some(b), _) => u64::from_be_bytes(b.try_into().unwrap_or_default()),
+            (false, _, Some(b)) => u32::from_be_bytes(b.try_into().unwrap_or_default()).into(),
+            _ => return, // too short to carry a header
+        };
+        if seq > r.packets {
+            r.lost += seq - r.packets - 1;
+            r.packets = seq;
+        } else {
+            *r.out_of_order.get_or_insert(0) += 1;
+            r.lost = r.lost.saturating_sub(1);
+        }
+        // The two clocks differ by a constant: it cancels out in the jitter.
+        let be = |i: usize| {
+            f64::from(u32::from_be_bytes([
+                buf[i],
+                buf[i + 1],
+                buf[i + 2],
+                buf[i + 3],
+            ]))
+        };
+        let sent = be(0) + be(4) / 1e6;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        let transit = now - sent;
+        if let Some(last) = self.last_transit {
+            r.jitter += ((transit - last).abs() - r.jitter) / 16.0;
+        }
+        self.last_transit = Some(transit);
+    }
+
+    fn report(&self) -> StreamReport {
+        StreamReport {
+            out_of_order: Some(self.report.out_of_order.unwrap_or(0)),
+            ..self.report
+        }
+    }
+}
+
+/// Windows reports an ICMP "port unreachable" received earlier as a reset on
+/// a later UDP call; it says nothing about the datagram at hand.
+fn is_icmp_reset(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// esnet sends these as a host-order int: little-endian on x86 and ARM.
+const UDP_HELLO: [u8; 4] = 0x3637_3839u32.to_le_bytes();
+const UDP_REPLY: [u8; 4] = 0x3938_3736u32.to_le_bytes();
+
+/// `value` or its legacy form (older iperf3), in either byte order.
+fn udp_magic(b: &[u8], value: u32, legacy: u32) -> bool {
+    [value, legacy]
+        .iter()
+        .any(|v| b == v.to_le_bytes() || b == v.to_be_bytes())
+}
+
+fn is_udp_reply(b: &[u8]) -> bool {
+    udp_magic(b, 0x3938_3736, 987_654_321)
+}
+
+fn is_udp_hello(b: &[u8]) -> bool {
+    udp_magic(b, 0x3637_3839, 123_456_789)
 }
 
 /// TCP connect durations to `addr`; failed connects are left out. Each
@@ -372,24 +694,43 @@ fn connect(addr: SocketAddr) -> Result<TcpStream, IperfError> {
         .map_err(fail("connection"))?;
     Ok(s)
 }
-
-fn params(reverse: bool, streams: usize, duration: Duration) -> String {
-    let secs = duration.as_secs_f64().ceil().max(1.0) as u64;
-    let reverse = if reverse { r#","reverse":true"# } else { "" };
+fn params(spec: &Spec, streams: usize) -> String {
+    let secs = spec.duration.as_secs_f64().ceil().max(1.0) as u64;
+    let mut extra = match spec.mode {
+        Mode::Download => r#","reverse":true"#.to_string(),
+        Mode::Both => r#","bidirectional":true"#.to_string(),
+        Mode::Upload => String::new(),
+    };
+    let (proto, len) = match spec.udp_bps {
+        None => ("tcp", BLOCK),
+        Some(bps) => {
+            // iperf3's bandwidth is per stream.
+            extra += &format!(r#","bandwidth":{}"#, (bps / streams as u64).max(1));
+            ("udp", UDP_LEN)
+        }
+    };
     format!(
-        r#"{{"tcp":true,"omit":0,"time":{secs},"num":0,"blockcount":0,"parallel":{streams}{reverse},"len":{BLOCK},"pacing_timer":1000,"client_version":"3.17"}}"#
+        r#"{{"{proto}":true,"omit":0,"time":{secs},"num":0,"blockcount":0,"parallel":{streams}{extra},"len":{len},"pacing_timer":1000,"client_version":"3.17"}}"#
     )
 }
 
-/// The results message (the client's, and the fake server's in the tests).
-fn results_json(bytes: &[u64], secs: f64) -> String {
-    let streams: Vec<String> = bytes
+/// The results message: one entry per stream, in creation order.
+fn results_json(reports: &[StreamReport], secs: f64) -> String {
+    let streams: Vec<String> = reports
         .iter()
         .enumerate()
-        .map(|(i, n)| {
+        .map(|(i, r)| {
+            let ooo = r
+                .out_of_order
+                .map(|n| format!(r#","outoforder":{n}"#))
+                .unwrap_or_default();
             format!(
-                r#"{{"id":{},"bytes":{n},"retransmits":-1,"jitter":0,"errors":0,"packets":0,"start_time":0,"end_time":{secs}}}"#,
-                stream_id(i)
+                r#"{{"id":{},"bytes":{},"retransmits":-1,"jitter":{},"errors":{},"omitted_errors":0,"packets":{},"omitted_packets":0{ooo},"start_time":0,"end_time":{secs}}}"#,
+                stream_id(i),
+                r.bytes,
+                r.jitter,
+                r.lost,
+                r.packets
             )
         })
         .collect();
@@ -593,7 +934,8 @@ pub(super) mod fake_server {
                 .unwrap()
                 .push((listener.local_addr()?, counts.iter().sum()));
         }
-        write_json(&mut ctrl, &results_json(&counts, 2.0))?;
+        let reports: Vec<StreamReport> = counts.iter().map(|&b| tcp_report(b)).collect();
+        write_json(&mut ctrl, &results_json(&reports, 2.0))?;
         send(&mut ctrl, DISPLAY_RESULTS)?;
         match state(&mut ctrl)? {
             IPERF_DONE => Ok(()),
@@ -648,45 +990,113 @@ fn is_timeout(e: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    /// A 2-stream TCP test (download when `reverse`): the bytes measured,
+    /// and the live count.
     fn run(addr: SocketAddr, reverse: bool) -> (Result<u64, IperfError>, u64) {
+        run_secs(addr, reverse, 2)
+    }
+
+    pub(in crate::speedtest) fn run_secs(
+        addr: SocketAddr,
+        reverse: bool,
+        secs: u64,
+    ) -> (Result<u64, IperfError>, u64) {
         let stop = AtomicBool::new(false);
-        let counter = AtomicU64::new(0);
-        let r = run_test(addr, reverse, 2, Duration::from_secs(2), &stop, &counter);
+        let live = Live::default();
+        let spec = Spec {
+            mode: if reverse {
+                Mode::Download
+            } else {
+                Mode::Upload
+            },
+            streams: 2,
+            duration: Duration::from_secs(secs),
+            udp_bps: None,
+        };
+        let r = run_test(addr, &spec, &stop, &live)
+            .map(|o| o.download.or(o.upload).map_or(0, |m| m.bytes));
+        let counter = if reverse { &live.received } else { &live.sent };
         (r, counter.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn udp_loss_and_order_are_counted_like_iperf3() {
+        let datagram = |seq: u32| {
+            let mut b = vec![0u8; 20];
+            b[8..12].copy_from_slice(&seq.to_be_bytes());
+            b
+        };
+        let mut rx = UdpReceiver::default();
+        for seq in [1, 2, 5, 3, 6] {
+            rx.datagram(&datagram(seq), false);
+        }
+        // 3 and 4 were missing after 5, then 3 came late: 4 is lost.
+        let r = rx.report();
+        assert_eq!((r.packets, r.lost, r.out_of_order), (6, 1, Some(1)));
+        assert_eq!(r.bytes, 100);
+        // Too short for a header: bytes only.
+        rx.datagram(&[0u8; 8], false);
+        assert_eq!((rx.report().bytes, rx.report().packets), (108, 6));
+        // 64-bit sequence numbers, when the client asks for them.
+        let mut rx = UdpReceiver::default();
+        let mut b = vec![0u8; 16];
+        b[8..16].copy_from_slice(&3u64.to_be_bytes());
+        rx.datagram(&b, true);
+        assert_eq!((rx.report().packets, rx.report().lost), (3, 2));
+    }
+
+    #[test]
+    fn udp_magic_numbers_are_accepted_in_both_byte_orders() {
+        assert!(is_udp_hello(&UDP_HELLO) && is_udp_reply(&UDP_REPLY));
+        assert!(is_udp_hello(&123_456_789u32.to_be_bytes()));
+        assert!(is_udp_reply(&0x3938_3736u32.to_be_bytes()));
+        // esnet picked values whose byte swap is the other one: the hello read
+        // the other way round is the reply, so only the context tells them apart.
+        assert_eq!(UDP_REPLY, 0x3637_3839u32.to_be_bytes());
     }
 
     fn describe(r: &Result<u64, IperfError>) -> String {
         match r {
             Ok(n) => format!("Ok({n})"),
             Err(IperfError::Busy) => "Busy".into(),
+            Err(IperfError::UdpBlocked) => "UdpBlocked".into(),
             Err(IperfError::Failed(m)) => format!("Failed({m})"),
         }
     }
 
     #[test]
     fn custom_server_parsing() {
+        let custom = |s: &str| candidates(&Server::Custom(s.into()));
+        assert_eq!(custom("10.0.0.5").unwrap(), vec![("10.0.0.5".into(), 5201)]);
         assert_eq!(
-            candidates(Some("10.0.0.5")).unwrap(),
-            vec![("10.0.0.5".into(), 5201)]
-        );
-        assert_eq!(
-            candidates(Some("srv.lan:5300")).unwrap(),
+            custom("srv.lan:5300").unwrap(),
             vec![("srv.lan".into(), 5300)]
         );
-        assert_eq!(
-            candidates(Some("[::1]:5202")).unwrap(),
-            vec![("::1".into(), 5202)]
-        );
-        assert!(candidates(Some("srv.lan:notaport")).is_err());
-        let auto = candidates(None).unwrap();
+        assert_eq!(custom("[::1]:5202").unwrap(), vec![("::1".into(), 5202)]);
+        assert!(custom("srv.lan:notaport").is_err());
+        assert!(custom("  ").is_err());
+        let in_range = |list: &[(String, u16)]| {
+            list.iter().all(|(h, p)| {
+                FR_SERVERS
+                    .iter()
+                    .any(|(_, fh, lo, hi)| fh == h && (lo..=hi).contains(&p))
+            })
+        };
+        let auto = candidates(&Server::Auto).unwrap();
         assert_eq!(auto.len(), 12);
-        assert!(auto.iter().all(|(h, p)| FR_SERVERS
-            .iter()
-            .any(|(fh, lo, hi)| fh == h && (lo..=hi).contains(&p))));
+        assert!(in_range(&auto));
+        // One chosen public host: only that host, on 8 distinct ports.
+        let one = candidates(&Server::Public("ping.online.net")).unwrap();
+        assert_eq!(one.len(), 8);
+        assert!(in_range(&one) && one.iter().all(|(h, _)| h == "ping.online.net"));
+        let mut ports: Vec<u16> = one.iter().map(|(_, p)| *p).collect();
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports.len(), 8);
     }
 
     #[test]
@@ -704,16 +1114,30 @@ mod tests {
     #[test]
     fn server_upload_counts_are_checked() {
         let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        let two = json(r#"{"streams":[{"bytes":100},{"bytes":50}]}"#);
-        assert!(matches!(server_received(&two, 2, 1000), Ok(150)));
+        let up = |j: &serde_json::Value, ids: &[usize], sent| {
+            server_measured(j, ids, sent, false).map(|m| m.bytes)
+        };
+        let two = json(r#"{"streams":[{"id":1,"bytes":100},{"id":3,"bytes":50}]}"#);
+        assert!(matches!(up(&two, &[1, 3], 1000), Ok(150)));
         // Never more than the client sent.
-        assert!(matches!(server_received(&two, 2, 120), Ok(120)));
-        // One entry per stream, and some bytes.
-        assert!(server_received(&two, 3, 1000).is_err());
-        assert!(server_received(&json(r#"{"streams":[]}"#), 0, 1000).is_err());
-        let zero = json(r#"{"streams":[{"bytes":0}]}"#);
-        assert!(server_received(&zero, 1, 1000).is_err());
-        assert!(server_received(&json("{}"), 1, 1000).is_err());
+        assert!(matches!(up(&two, &[1, 3], 120), Ok(120)));
+        // Only the client's sending streams (both at once lists the others).
+        assert!(matches!(up(&two, &[1], 1000), Ok(100)));
+        // One entry per sending stream, and some bytes.
+        assert!(up(&two, &[1, 3, 4], 1000).is_err());
+        assert!(up(&json(r#"{"streams":[]}"#), &[], 1000).is_err());
+        let zero = json(r#"{"streams":[{"id":1,"bytes":0}]}"#);
+        assert!(up(&zero, &[1], 1000).is_err());
+        assert!(up(&json("{}"), &[1], 1000).is_err());
+        // UDP: the receiving server's figures.
+        let udp =
+            json(r#"{"streams":[{"id":1,"bytes":1000,"packets":100,"errors":2,"jitter":0.002}]}"#);
+        let u = server_measured(&udp, &[1], 5000, true)
+            .unwrap()
+            .udp
+            .unwrap();
+        assert_eq!((u.packets, u.lost, u.out_of_order), (100, 2, None));
+        assert!((u.jitter.as_secs_f64() - 0.002).abs() < 1e-9);
     }
 
     #[test]
@@ -769,42 +1193,60 @@ mod tests {
         assert_eq!(connect_times(listener.local_addr().unwrap(), 3).len(), 3);
     }
 
-    /// Upload then download (4 streams: ids 1, 3, 4, 5) against the first
-    /// free Auto FR server. Needs the internet:
+    /// Every mode (TCP and UDP at 50 Mbit/s; upload, download, both at once;
+    /// 4 streams) against the public FR servers, each on the first free
+    /// port. Needs the internet:
     /// `cargo test -- --ignored real_iperf --nocapture`
     #[test]
     #[ignore = "needs network access"]
     fn real_iperf() {
         use std::net::ToSocketAddrs;
         let stop = AtomicBool::new(false);
-        let secs = Duration::from_secs(5);
-        for (host, port) in candidates(None).unwrap() {
-            let Some(addr) = (host.as_str(), port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut a| a.next())
-            else {
-                println!("{host}: no address");
-                continue;
-            };
-            let sent = AtomicU64::new(0);
-            let up = run_test(addr, false, 4, secs, &stop, &sent);
-            println!(
-                "{host}:{port} ({addr}) upload: {}, client sent {}",
-                describe(&up),
-                sent.load(Ordering::Relaxed)
-            );
-            match up {
-                Err(IperfError::Failed(m)) if m.starts_with("server error") => panic!("{m}"),
-                Err(_) => continue,
-                Ok(n) => assert!(n > 1_000_000),
+        let modes = [Mode::Upload, Mode::Download, Mode::Both];
+        for udp_bps in [None, Some(50_000_000)] {
+            for mode in modes {
+                let spec = Spec {
+                    mode,
+                    streams: 4,
+                    duration: Duration::from_secs(3),
+                    udp_bps,
+                };
+                let mut done = false;
+                for (host, port) in candidates(&Server::Auto).unwrap() {
+                    let Some(addr) = (host.as_str(), port)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut a| a.next())
+                    else {
+                        continue;
+                    };
+                    let live = Live::default();
+                    match run_test(addr, &spec, &stop, &live) {
+                        Ok(o) => {
+                            for (name, m) in [("down", &o.download), ("up", &o.upload)] {
+                                if let Some(m) = m {
+                                    println!(
+                                        "{mode:?} udp={udp_bps:?} {host}:{port} {name}: {} bytes, {:?}",
+                                        m.bytes, m.udp
+                                    );
+                                    assert!(m.bytes > 100_000);
+                                    assert_eq!(m.udp.is_some(), udp_bps.is_some());
+                                }
+                            }
+                            done = true;
+                            break;
+                        }
+                        Err(IperfError::Busy | IperfError::UdpBlocked) => continue,
+                        Err(IperfError::Failed(e)) => {
+                            println!("{mode:?} udp={udp_bps:?} {host}:{port}: {e}");
+                            if e.starts_with("server error") {
+                                panic!("{e}");
+                            }
+                        }
+                    }
+                }
+                assert!(done, "{mode:?} udp={udp_bps:?}: no server took the test");
             }
-            let received = AtomicU64::new(0);
-            let down = run_test(addr, true, 4, secs, &stop, &received);
-            println!("{host}:{port} download: {}", describe(&down));
-            assert!(matches!(down, Ok(n) if n > 1_000_000));
-            return;
         }
-        panic!("every Auto server was busy or unreachable");
     }
 }

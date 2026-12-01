@@ -17,20 +17,24 @@ use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
 mod dns_tab;
+mod home_tab;
 mod mtu_tab;
 mod netconfig_tab;
 mod packet_tab;
 mod ping_tab;
+mod publicip_tab;
 mod settings_tab;
 mod speedtest_tab;
 mod trace_tab;
 
 use arp_tab::ArpTab;
 use dns_tab::DnsTab;
+use home_tab::HomeTab;
 use mtu_tab::MtuTab;
 use netconfig_tab::NetTab;
 use packet_tab::PacketTab;
 use ping_tab::PingTab;
+use publicip_tab::PublicIpTab;
 use settings_tab::SettingsTab;
 use speedtest_tab::SpeedTab;
 use trace_tab::TraceTab;
@@ -46,6 +50,8 @@ pub enum Event {
     Packet(String),
     /// A freshly gathered network configuration report.
     NetConfig(NetReport),
+    PublicIp(crate::publicip::PublicIpReport),
+    Home(crate::home::HomeReport),
 }
 
 /// How long the settings must stay unchanged before they are written.
@@ -56,6 +62,7 @@ type NavItem = (Tab, &'static str, &'static str);
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    Home,
     Ping,
     Traceroute,
     Mtu,
@@ -64,6 +71,7 @@ enum Tab {
     Arp,
     Packet,
     NetConfig,
+    PublicIp,
     Settings,
 }
 
@@ -399,6 +407,7 @@ pub struct RustyToolsApp {
     tab: Tab,
     rx: Receiver<Event>,
     shared: Shared,
+    home: HomeTab,
     ping: PingTab,
     trace: TraceTab,
     mtu: MtuTab,
@@ -407,6 +416,7 @@ pub struct RustyToolsApp {
     arp: ArpTab,
     packet: PacketTab,
     net: NetTab,
+    public_ip: PublicIpTab,
     settings: SettingsTab,
     /// Logo texture, built once from the rendered RGBA buffer.
     logo_tex: egui::TextureHandle,
@@ -426,7 +436,7 @@ impl RustyToolsApp {
             .load_texture("logo", logo_image, egui::TextureOptions::LINEAR);
         let (tx, rx) = channel();
         Self {
-            tab: Tab::Ping,
+            tab: Tab::Home,
             rx,
             shared: Shared {
                 tx,
@@ -437,6 +447,7 @@ impl RustyToolsApp {
                 delete_confirm: None,
                 logs_message: None,
             },
+            home: HomeTab::default(),
             ping: PingTab::default(),
             trace: TraceTab::default(),
             mtu: MtuTab::default(),
@@ -445,6 +456,7 @@ impl RustyToolsApp {
             arp: ArpTab::default(),
             packet: PacketTab::default(),
             net: NetTab::default(),
+            public_ip: PublicIpTab::default(),
             settings: SettingsTab::default(),
             logo_tex,
         }
@@ -461,6 +473,8 @@ impl RustyToolsApp {
                 Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),
                 Event::NetConfig(report) => self.net.on_report(report),
+                Event::PublicIp(report) => self.public_ip.on_report(report),
+                Event::Home(report) => self.home.on_report(report),
             }
         }
     }
@@ -470,11 +484,13 @@ impl RustyToolsApp {
         self.ping.is_running()
             || self.trace.is_running()
             || self.mtu.is_running()
-            || self.speed.is_running()
+            || self.speed.is_busy()
             || self.dns.is_busy()
             || self.arp.is_busy()
             || self.packet.is_running()
             || self.net.is_busy()
+            || self.public_ip.is_busy()
+            || self.home.is_busy()
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -502,6 +518,10 @@ impl RustyToolsApp {
             });
         });
         ui.add_space(20.0);
+        if nav_item(ui, self.tab == Tab::Home, "🏠", "Home") {
+            self.tab = Tab::Home;
+        }
+        ui.add_space(14.0);
 
         let groups: [(&str, &[NavItem]); 2] = [
             (
@@ -512,6 +532,7 @@ impl RustyToolsApp {
                     (Tab::Mtu, "📏", "MTU test"),
                     (Tab::Speed, "🚀", "Speedtest"),
                     (Tab::Dns, "🌐", "DNS"),
+                    (Tab::PublicIp, "🌍", "Public IP"),
                     (Tab::Packet, "📨", "Packet sender"),
                 ],
             ),
@@ -590,6 +611,7 @@ impl eframe::App for RustyToolsApp {
         let busy = self.busy();
         let shared = &mut self.shared;
         match self.tab {
+            Tab::Home => self.home.ui(ctx, shared),
             Tab::Ping => self.ping.ui(ctx, shared),
             Tab::Traceroute => self.trace.ui(ctx, shared),
             Tab::Mtu => self.mtu.ui(ctx, shared),
@@ -598,6 +620,7 @@ impl eframe::App for RustyToolsApp {
             Tab::Arp => self.arp.ui(ctx, shared),
             Tab::Packet => self.packet.ui(ctx, shared),
             Tab::NetConfig => self.net.ui(ctx, shared),
+            Tab::PublicIp => self.public_ip.ui(ctx, shared),
             Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
         if let Some(due_in) = self.shared.save_config(false) {
