@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Auto FR servers: host and the port range they listen on.
-pub(super) const FR_SERVERS: &[(&str, u16, u16)] = &[
-    ("ping.online.net", 5200, 5209),
-    ("iperf3.moji.fr", 5200, 5240),
-    ("speedtest.milkywan.fr", 9200, 9240),
-    ("paris.bbr.iperf.bytel.fr", 9200, 9240),
+use super::Server;
+
+/// Public French servers: operator, host and the port range they listen on.
+pub const FR_SERVERS: &[(&str, &str, u16, u16)] = &[
+    ("Scaleway", "ping.online.net", 5200, 5209),
+    ("Moji", "iperf3.moji.fr", 5200, 5240),
+    ("MilkyWan", "speedtest.milkywan.fr", 9200, 9240),
+    ("Bouygues Telecom", "paris.bbr.iperf.bytel.fr", 9200, 9240),
 ];
 pub(super) const DEFAULT_PORT: u16 = 5201;
 
@@ -50,22 +52,19 @@ pub(super) enum IperfError {
 }
 
 /// Servers to try: the custom one (`host`, `host:port` or `[v6]:port`), or
-/// for each Auto FR host, three distinct random ports of its range.
-pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, String> {
-    let Some(custom) = custom else {
-        let mut rng = Rng::from_clock();
-        let mut list = Vec::new();
-        for &(host, lo, hi) in FR_SERVERS {
-            let mut ports: Vec<u16> = Vec::new();
-            while ports.len() < 3 {
-                let port = lo + (rng.next() % u64::from(hi - lo + 1)) as u16;
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
-            }
-            list.extend(ports.into_iter().map(|p| (host.to_string(), p)));
+/// distinct random ports of the public host(s): three per host for Auto,
+/// eight for a single chosen host (a busy port is common and quick to skip).
+pub(super) fn candidates(server: &Server) -> Result<Vec<(String, u16)>, String> {
+    let custom = match server {
+        Server::Custom(custom) => custom,
+        Server::Auto | Server::Public(_) => {
+            let hosts: Vec<_> = FR_SERVERS
+                .iter()
+                .filter(|s| !matches!(server, Server::Public(h) if *h != s.1))
+                .collect();
+            let per_host = if hosts.len() == 1 { 8 } else { 3 };
+            return Ok(random_ports(&hosts, per_host));
         }
-        return Ok(list);
     };
 
     let s = custom.trim();
@@ -92,7 +91,7 @@ pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, Str
         }
     };
     if host.is_empty() {
-        return Err("no server given".into());
+        return Err("Enter your iperf3 server (host or host:port).".into());
     }
     let port = match port {
         None => DEFAULT_PORT,
@@ -103,6 +102,23 @@ pub(super) fn candidates(custom: Option<&str>) -> Result<Vec<(String, u16)>, Str
             .ok_or_else(|| format!("invalid port: {p}"))?,
     };
     Ok(vec![(host.to_string(), port)])
+}
+
+/// `per_host` distinct random ports of each host's range, host by host.
+fn random_ports(hosts: &[&(&str, &str, u16, u16)], per_host: usize) -> Vec<(String, u16)> {
+    let mut rng = Rng::from_clock();
+    let mut list = Vec::new();
+    for &&(_, host, lo, hi) in hosts {
+        let mut ports: Vec<u16> = Vec::new();
+        while ports.len() < per_host.min(usize::from(hi - lo) + 1) {
+            let port = lo + (rng.next() % u64::from(hi - lo + 1)) as u16;
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+        list.extend(ports.into_iter().map(|p| (host.to_string(), p)));
+    }
+    list
 }
 
 /// Runs one iperf3 TCP test against `addr`: download when `reverse` (the
@@ -669,24 +685,33 @@ mod tests {
 
     #[test]
     fn custom_server_parsing() {
+        let custom = |s: &str| candidates(&Server::Custom(s.into()));
+        assert_eq!(custom("10.0.0.5").unwrap(), vec![("10.0.0.5".into(), 5201)]);
         assert_eq!(
-            candidates(Some("10.0.0.5")).unwrap(),
-            vec![("10.0.0.5".into(), 5201)]
-        );
-        assert_eq!(
-            candidates(Some("srv.lan:5300")).unwrap(),
+            custom("srv.lan:5300").unwrap(),
             vec![("srv.lan".into(), 5300)]
         );
-        assert_eq!(
-            candidates(Some("[::1]:5202")).unwrap(),
-            vec![("::1".into(), 5202)]
-        );
-        assert!(candidates(Some("srv.lan:notaport")).is_err());
-        let auto = candidates(None).unwrap();
+        assert_eq!(custom("[::1]:5202").unwrap(), vec![("::1".into(), 5202)]);
+        assert!(custom("srv.lan:notaport").is_err());
+        assert!(custom("  ").is_err());
+        let in_range = |list: &[(String, u16)]| {
+            list.iter().all(|(h, p)| {
+                FR_SERVERS
+                    .iter()
+                    .any(|(_, fh, lo, hi)| fh == h && (lo..=hi).contains(&p))
+            })
+        };
+        let auto = candidates(&Server::Auto).unwrap();
         assert_eq!(auto.len(), 12);
-        assert!(auto.iter().all(|(h, p)| FR_SERVERS
-            .iter()
-            .any(|(fh, lo, hi)| fh == h && (lo..=hi).contains(&p))));
+        assert!(in_range(&auto));
+        // One chosen public host: only that host, on 8 distinct ports.
+        let one = candidates(&Server::Public("ping.online.net")).unwrap();
+        assert_eq!(one.len(), 8);
+        assert!(in_range(&one) && one.iter().all(|(h, _)| h == "ping.online.net"));
+        let mut ports: Vec<u16> = one.iter().map(|(_, p)| *p).collect();
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports.len(), 8);
     }
 
     #[test]
@@ -778,7 +803,7 @@ mod tests {
         use std::net::ToSocketAddrs;
         let stop = AtomicBool::new(false);
         let secs = Duration::from_secs(5);
-        for (host, port) in candidates(None).unwrap() {
+        for (host, port) in candidates(&Server::Auto).unwrap() {
             let Some(addr) = (host.as_str(), port)
                 .to_socket_addrs()
                 .ok()

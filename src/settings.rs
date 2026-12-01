@@ -23,7 +23,9 @@ pub struct AppConfig {
     pub mtu_max: u16,
     pub mtu_attempts: u8,
     pub mtu_timeout_s: f32,
-    /// Empty = Auto (French public servers).
+    /// "" = Auto, a `speedtest::FR_SERVERS` host, or "custom".
+    pub speed_server: String,
+    /// The custom iperf3 server (`host[:port]`).
     pub speed_iperf_server: String,
     pub speed_streams: u8,
     /// Per direction.
@@ -51,6 +53,7 @@ impl Default for AppConfig {
             mtu_max: 1500,
             mtu_attempts: 3,
             mtu_timeout_s: 1.0,
+            speed_server: String::new(),
             speed_iperf_server: String::new(),
             speed_streams: 4,
             speed_duration_s: 10,
@@ -191,6 +194,7 @@ mod tests {
     fn old_configs_get_speedtest_defaults() {
         // v1.3.0 saved a `speed_method` field: it must not make the file unreadable.
         let cfg: AppConfig = serde_json::from_str(r#"{"speed_method": "cloudflare"}"#).unwrap();
+        assert_eq!(cfg.speed_server, "");
         assert_eq!(cfg.speed_iperf_server, "");
         assert_eq!(cfg.speed_streams, 4);
         assert_eq!(cfg.speed_duration_s, 10);

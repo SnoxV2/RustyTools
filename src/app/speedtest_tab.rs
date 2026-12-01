@@ -7,9 +7,13 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use super::{error_label, fmt_ms_opt, log_files_ui, run_button, Shared};
 use crate::speedtest::{
-    self, Phase, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S, STREAMS,
+    self, Phase, Server, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S,
+    FR_SERVERS, STREAMS,
 };
 use crate::{theme, util};
+
+/// `speed_server` value of the custom choice.
+const CUSTOM: &str = "custom";
 
 /// One finished test of this session.
 struct HistoryRow {
@@ -74,9 +78,16 @@ impl SpeedTab {
     fn start(&mut self, shared: &Shared) {
         self.error = None;
         let cfg = &shared.config;
-        let server = cfg.speed_iperf_server.trim();
+        let server = match cfg.speed_server.as_str() {
+            CUSTOM => Server::Custom(cfg.speed_iperf_server.trim().to_string()),
+            // A host no longer in the list falls back to Auto.
+            host => FR_SERVERS
+                .iter()
+                .find(|s| s.1 == host)
+                .map_or(Server::Auto, |s| Server::Public(s.1)),
+        };
         let params = SpeedParams {
-            server: (!server.is_empty()).then(|| server.to_string()),
+            server,
             streams: cfg.speed_streams,
             duration: Duration::from_secs(cfg.speed_duration_s.into()),
         };
@@ -126,18 +137,44 @@ impl SpeedTab {
         let cfg = &mut shared.config;
         let mut changed = false;
         ui.label("iperf3 server:");
-        changed |= ui
-            .add_enabled(
-                !running,
-                egui::TextEdit::singleline(&mut cfg.speed_iperf_server)
-                    .margin(theme::TEXT_EDIT_MARGIN)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(
-                        egui::RichText::new("Auto (French public servers) — or host:port")
-                            .color(theme::HINT),
-                    ),
-            )
-            .changed();
+        let label = |value: &str| match value {
+            "" => "Auto (French public servers)".to_string(),
+            CUSTOM => "Custom server…".to_string(),
+            host => FR_SERVERS
+                .iter()
+                .find(|s| s.1 == host)
+                .map_or_else(|| host.to_string(), |s| format!("{} — {}", s.0, s.1)),
+        };
+        let choices = std::iter::once("")
+            .chain(FR_SERVERS.iter().map(|s| s.1))
+            .chain(std::iter::once(CUSTOM));
+        ui.add_enabled_ui(!running, |ui| {
+            egui::ComboBox::from_id_salt("speed_server")
+                .width(ui.available_width())
+                .selected_text(label(&cfg.speed_server))
+                .show_ui(ui, |ui| {
+                    for value in choices {
+                        changed |= ui
+                            .selectable_value(
+                                &mut cfg.speed_server,
+                                value.to_string(),
+                                label(value),
+                            )
+                            .changed();
+                    }
+                });
+        });
+        if cfg.speed_server == CUSTOM {
+            changed |= ui
+                .add_enabled(
+                    !running,
+                    egui::TextEdit::singleline(&mut cfg.speed_iperf_server)
+                        .margin(theme::TEXT_EDIT_MARGIN)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(egui::RichText::new("host or host:port").color(theme::HINT)),
+                )
+                .changed();
+        }
         ui.add_space(6.0);
         let duration = (*DURATION_S.start() as u8)..=(*DURATION_S.end() as u8);
         egui::Grid::new("speed_params")
@@ -216,8 +253,8 @@ impl SpeedTab {
             None if self.history.is_empty() && !running => {
                 ui.label(
                     "Start a test to measure your download and upload speed and your \
-                     latency. Leave the server empty to use a public French iperf3 \
-                     server, or enter one of yours.",
+                     latency. Auto picks the first free public French iperf3 server; \
+                     you can also choose one, or enter your own.",
                 );
                 return;
             }

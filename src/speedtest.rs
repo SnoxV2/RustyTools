@@ -21,6 +21,7 @@ use crate::util;
 mod iperf;
 
 use iperf::IperfError;
+pub use iperf::FR_SERVERS;
 
 pub const STREAMS: RangeInclusive<u8> = 1..=16;
 /// Seconds per direction.
@@ -32,12 +33,20 @@ const POLL: Duration = Duration::from_millis(20);
 const IPERF_CONNECTS: usize = 5;
 /// The error of a part that `stop` cut short (never shown as a failure).
 const STOPPED: &str = "Stopped.";
-const ALL_BUSY: &str =
-    "All Auto (FR) iperf3 servers are busy. Try again later or enter your own server.";
+const ALL_BUSY: &str = "The public iperf3 servers tried are all busy. Try again later, \
+     pick another server or enter your own.";
+
+pub enum Server {
+    /// The first free server of `FR_SERVERS`.
+    Auto,
+    /// One `FR_SERVERS` host, on any free port of its range.
+    Public(&'static str),
+    /// iperf3 `host[:port]`.
+    Custom(String),
+}
 
 pub struct SpeedParams {
-    /// iperf3 `host[:port]`; `None` = Auto FR: pick a French public server.
-    pub server: Option<String>,
+    pub server: Server,
     pub streams: u8,
     pub duration: Duration,
 }
@@ -175,7 +184,7 @@ fn start_unchecked(
     let handle = {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            let result = iperf_test(params.server.as_deref(), &params, &stop, &tx);
+            let result = iperf_test(&params, &stop, &tx);
             // Only finished tests are logged.
             if let (Ok(r), false) = (&result, stopped(&stop)) {
                 log_result(&mut file, r);
@@ -346,20 +355,20 @@ fn iperf_error(host: &str, port: u16, e: IperfError) -> String {
 }
 
 fn iperf_test(
-    custom: Option<&str>,
     p: &SpeedParams,
     stop: &AtomicBool,
     tx: &Sender<Event>,
 ) -> Result<SpeedResult, String> {
-    let candidates = iperf::candidates(custom)?;
-    iperf_test_on(&candidates, custom.is_none(), p, stop, tx)
+    let candidates = iperf::candidates(&p.server)?;
+    let public = !matches!(p.server, Server::Custom(_));
+    iperf_test_on(&candidates, public, p, stop, tx)
 }
 
-/// Auto (FR) (`auto`) tries the candidates in turn until one takes the
-/// download. A busy server, or one that fails during the test (a busy server
-/// may just reset the connection), moves on to the next port; a host that
-/// cannot be resolved or reached is skipped with all its ports. A custom
-/// server stops at its first error.
+/// A public server (`auto`: Auto or one chosen host) tries the candidates in
+/// turn until one takes the download. A busy server, or one that fails during
+/// the test (a busy server may just reset the connection), moves on to the
+/// next port; a host that cannot be resolved or reached is skipped with all
+/// its ports. A custom server stops at its first error.
 fn iperf_test_on(
     candidates: &[(String, u16)],
     auto: bool,
@@ -428,7 +437,7 @@ fn iperf_test_on(
             return Err(ALL_BUSY.to_string());
         }
         return Err(format!(
-            "Cannot reach any Auto (FR) iperf3 server (last error: {last_error})."
+            "Cannot reach the public iperf3 server (last error: {last_error})."
         ));
     };
     let server = host_port(host, port);
@@ -506,7 +515,7 @@ mod tests {
         assert_eq!(trimmed_bps(&pts, RAMP_S), Some(100_000_000.0));
     }
 
-    fn params(server: Option<String>, streams: u8, secs: u64) -> SpeedParams {
+    fn params(server: Server, streams: u8, secs: u64) -> SpeedParams {
         SpeedParams {
             server,
             streams,
@@ -514,8 +523,8 @@ mod tests {
         }
     }
 
-    fn custom(addr: SocketAddr) -> Option<String> {
-        Some(addr.to_string())
+    fn custom(addr: SocketAddr) -> Server {
+        Server::Custom(addr.to_string())
     }
 
     fn log_dir(name: &str) -> PathBuf {
@@ -578,7 +587,7 @@ mod tests {
             .collect();
         let (tx, rx) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let p = params(None, 1, 2);
+        let p = params(Server::Auto, 1, 2);
         let r = iperf_test_on(&list, true, &p, &stop, &tx);
         let statuses = rx
             .try_iter()
@@ -619,7 +628,12 @@ mod tests {
     fn auto_skips_an_unreachable_host_and_says_so() {
         let (r, statuses) = auto_on(&[closed_port(), closed_port()]);
         let e = r.unwrap_err();
-        assert!(e.starts_with("Cannot reach any Auto (FR) iperf3 server (last error: cannot connect to 127.0.0.1:"), "{e}");
+        assert!(
+            e.starts_with(
+                "Cannot reach the public iperf3 server (last error: cannot connect to 127.0.0.1:"
+            ),
+            "{e}"
+        );
         // The host's second port is not tried.
         let tried = statuses
             .iter()
@@ -639,7 +653,7 @@ mod tests {
         let dir = log_dir("bad");
         for (streams, secs) in [(0, 10), (17, 10), (4, 4), (4, 31)] {
             let (tx, _rx) = mpsc::channel();
-            let p = params(None, streams, secs);
+            let p = params(Server::Auto, streams, secs);
             assert!(start(p, dir.to_str().unwrap(), tx).is_err());
         }
         assert!(!dir.exists());
@@ -647,7 +661,7 @@ mod tests {
 
     /// A full test through `start` (5 s per direction). Needs the internet:
     /// `cargo test --release -- --ignored real_speedtest --nocapture`
-    fn real(server: Option<String>, streams: u8, name: &str) {
+    fn real(server: Server, streams: u8, name: &str) {
         let dir = log_dir(name);
         let (tx, rx) = mpsc::channel();
         let _session = start(params(server, streams, 5), dir.to_str().unwrap(), tx).unwrap();
@@ -668,6 +682,12 @@ mod tests {
     #[test]
     #[ignore = "needs network access"]
     fn real_speedtest_iperf() {
-        real(None, 4, "iperf");
+        real(Server::Auto, 4, "iperf");
+    }
+
+    #[test]
+    #[ignore = "needs network access"]
+    fn real_speedtest_one_public_server() {
+        real(Server::Public("iperf3.moji.fr"), 4, "moji");
     }
 }
