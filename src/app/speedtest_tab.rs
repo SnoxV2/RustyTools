@@ -1,5 +1,4 @@
-//! Speedtest page: download, upload and latency through Cloudflare or an
-//! iperf3 server.
+//! Speedtest page: download, upload and latency through an iperf3 server.
 
 use std::time::Duration;
 
@@ -8,22 +7,19 @@ use egui_plot::{Legend, Line, Plot, PlotPoints};
 
 use super::{error_label, fmt_ms_opt, log_files_ui, run_button, Shared};
 use crate::speedtest::{
-    self, Method, Phase, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S, STREAMS,
+    self, Phase, SpeedEvent, SpeedParams, SpeedResult, SpeedSession, DURATION_S, STREAMS,
 };
 use crate::{theme, util};
 
 /// One finished test of this session.
 struct HistoryRow {
     time: String,
-    method: &'static str,
     result: SpeedResult,
 }
 
 #[derive(Default)]
 pub(super) struct SpeedTab {
     session: Option<SpeedSession>,
-    /// Method label of the running test, for the history.
-    method: &'static str,
     status: String,
     /// Parts that failed in the last test (their status lines), shown with the result.
     failures: Vec<String>,
@@ -66,7 +62,6 @@ impl SpeedTab {
                         0,
                         HistoryRow {
                             time: util::now_str(),
-                            method: self.method,
                             result: r.clone(),
                         },
                     );
@@ -79,24 +74,15 @@ impl SpeedTab {
     fn start(&mut self, shared: &Shared) {
         self.error = None;
         let cfg = &shared.config;
-        let iperf = cfg.speed_method == "iperf3";
         let server = cfg.speed_iperf_server.trim();
-        let method = if iperf {
-            Method::Iperf3 {
-                server: (!server.is_empty()).then(|| server.to_string()),
-            }
-        } else {
-            Method::Cloudflare
-        };
         let params = SpeedParams {
-            method,
+            server: (!server.is_empty()).then(|| server.to_string()),
             streams: cfg.speed_streams,
             duration: Duration::from_secs(cfg.speed_duration_s.into()),
         };
         match speedtest::start(params, &cfg.log_dir, shared.tx.clone()) {
             Ok(session) => {
                 self.session = Some(session);
-                self.method = if iperf { "iperf3" } else { "Cloudflare" };
                 self.download.clear();
                 self.upload.clear();
                 self.result = None;
@@ -132,31 +118,17 @@ impl SpeedTab {
         ui.heading("Speedtest");
         ui.add_space(4.0);
         ui.weak(
-            "Measures download, upload and latency through Cloudflare, or through an \
-             iperf3 server (public French servers or your own).",
+            "Measures download, upload and latency with iperf3, against a public \
+             French server or your own.",
         );
         ui.add_space(8.0);
 
         let cfg = &mut shared.config;
         let mut changed = false;
-        ui.add_enabled_ui(!running, |ui| {
-            changed |= ui
-                .radio_value(
-                    &mut cfg.speed_method,
-                    "cloudflare".to_string(),
-                    "Cloudflare",
-                )
-                .changed();
-            changed |= ui
-                .radio_value(&mut cfg.speed_method, "iperf3".to_string(), "iperf3")
-                .changed();
-        });
-        ui.add_space(6.0);
-        let iperf = cfg.speed_method == "iperf3";
         ui.label("iperf3 server:");
         changed |= ui
             .add_enabled(
-                !running && iperf,
+                !running,
                 egui::TextEdit::singleline(&mut cfg.speed_iperf_server)
                     .margin(theme::TEXT_EDIT_MARGIN)
                     .desired_width(f32::INFINITY)
@@ -244,8 +216,8 @@ impl SpeedTab {
             None if self.history.is_empty() && !running => {
                 ui.label(
                     "Start a test to measure your download and upload speed and your \
-                     latency. Cloudflare needs no setup; iperf3 tests against a public \
-                     French server or one of yours.",
+                     latency. Leave the server empty to use a public French iperf3 \
+                     server, or enter one of yours.",
                 );
                 return;
             }
@@ -352,13 +324,12 @@ fn history_table(ui: &mut egui::Ui, rows: &[HistoryRow]) {
         .min_col_width(60.0)
         .spacing(egui::vec2(16.0, 5.0))
         .show(ui, |ui| {
-            for header in ["Time", "Method", "Server", "↓", "↑", "Latency"] {
+            for header in ["Time", "Server", "↓", "↑", "Latency"] {
                 ui.strong(header);
             }
             ui.end_row();
             for row in rows {
                 ui.label(&row.time);
-                ui.label(row.method);
                 ui.weak(&row.result.server);
                 ui.label(fmt_mbps(row.result.download_bps));
                 ui.label(fmt_mbps(row.result.upload_bps));

@@ -1,5 +1,5 @@
-//! Speedtest core: the types shared by the test back ends (Cloudflare and
-//! iperf3) and the UI, and the math that turns raw measurements into the
+//! Speedtest core: the types shared by the iperf3 client and the UI, and the
+//! math that turns raw measurements into the
 //! figures shown: latency median and jitter, and throughput that leaves out
 //! the TCP ramp-up. `start` runs a test (latency, download, upload) in a
 //! background thread and logs each finished test to a CSV file.
@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 use crate::app::Event;
 use crate::util;
 
-mod cloudflare;
 mod iperf;
 
 use iperf::IperfError;
@@ -30,23 +29,15 @@ pub const DURATION_S: RangeInclusive<u64> = 5..=30;
 const SAMPLE_EVERY: Duration = Duration::from_millis(250);
 /// How often a phase checks whether its workers have ended.
 const POLL: Duration = Duration::from_millis(20);
-const CLOUDFLARE_PINGS: usize = 20;
 const IPERF_CONNECTS: usize = 5;
 /// The error of a part that `stop` cut short (never shown as a failure).
 const STOPPED: &str = "Stopped.";
-const ALL_BUSY: &str = "All Auto (FR) iperf3 servers are busy. Try again later or use Cloudflare.";
-
-/// Where the throughput measurement runs.
-pub enum Method {
-    Cloudflare,
-    /// `None` = Auto FR: pick a French iperf3 server.
-    Iperf3 {
-        server: Option<String>,
-    },
-}
+const ALL_BUSY: &str =
+    "All Auto (FR) iperf3 servers are busy. Try again later or enter your own server.";
 
 pub struct SpeedParams {
-    pub method: Method,
+    /// iperf3 `host[:port]`; `None` = Auto FR: pick a French public server.
+    pub server: Option<String>,
     pub streams: u8,
     pub duration: Duration,
 }
@@ -177,20 +168,17 @@ fn start_unchecked(
         .map_err(|e| format!("failed to create log file {}: {e}", path.display()))?;
     let _ = writeln!(
         file,
-        "timestamp;method;server;download_mbps;upload_mbps;latency_ms;jitter_ms"
+        "timestamp;server;download_mbps;upload_mbps;latency_ms;jitter_ms"
     );
 
     let stop = Arc::new(AtomicBool::new(false));
     let handle = {
         let stop = stop.clone();
         std::thread::spawn(move || {
-            let result = match &params.method {
-                Method::Cloudflare => cloudflare_test(&params, &stop, &tx),
-                Method::Iperf3 { server } => iperf_test(server.as_deref(), &params, &stop, &tx),
-            };
+            let result = iperf_test(params.server.as_deref(), &params, &stop, &tx);
             // Only finished tests are logged.
             if let (Ok(r), false) = (&result, stopped(&stop)) {
-                log_result(&mut file, &params.method, r);
+                log_result(&mut file, r);
             }
             send(&tx, SpeedEvent::Done(result));
         })
@@ -214,11 +202,7 @@ fn stopped(stop: &AtomicBool) -> bool {
     stop.load(Ordering::SeqCst)
 }
 
-fn log_result(file: &mut File, method: &Method, r: &SpeedResult) {
-    let method = match method {
-        Method::Cloudflare => "cloudflare",
-        Method::Iperf3 { .. } => "iperf3",
-    };
+fn log_result(file: &mut File, r: &SpeedResult) {
     let mbps = |bps: Option<f64>| bps.map(|b| format!("{:.2}", b / 1e6)).unwrap_or_default();
     let ms = |d: Option<Duration>| {
         d.map(|d| format!("{:.3}", d.as_secs_f64() * 1000.0))
@@ -226,7 +210,7 @@ fn log_result(file: &mut File, method: &Method, r: &SpeedResult) {
     };
     let _ = writeln!(
         file,
-        "{};{method};{};{};{};{};{}",
+        "{};{};{};{};{};{}",
         util::now_str(),
         r.server,
         mbps(r.download_bps),
@@ -237,20 +221,15 @@ fn log_result(file: &mut File, method: &Method, r: &SpeedResult) {
     let _ = file.flush();
 }
 
-/// The result from its three parts: an error only when none of them was
-/// measured; otherwise `None` for each failed part, named in a status line.
+/// The result: `None` for each failed part, named in a status line.
 fn finish(
     tx: &Sender<Event>,
     server: String,
-    latency: Result<Latency, String>,
+    latency: Latency,
     download: Result<f64, String>,
     upload: Result<f64, String>,
 ) -> Result<SpeedResult, String> {
-    if let (Err(e), Err(_), Err(_)) = (&latency, &download, &upload) {
-        return Err(e.clone());
-    }
     let failures = [
-        ("Latency", latency.as_ref().err()),
         ("Download", download.as_ref().err()),
         ("Upload", upload.as_ref().err()),
     ];
@@ -261,7 +240,7 @@ fn finish(
     }
     Ok(SpeedResult {
         server,
-        latency: latency.ok(),
+        latency: Some(latency),
         download_bps: download.ok(),
         upload_bps: upload.ok(),
     })
@@ -317,64 +296,6 @@ fn run_phase<T: Send>(
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     (results, points)
-}
-
-fn cloudflare_test(
-    p: &SpeedParams,
-    stop: &AtomicBool,
-    tx: &Sender<Event>,
-) -> Result<SpeedResult, String> {
-    send(tx, SpeedEvent::Server(cloudflare::SERVER.to_string()));
-    let agent = cloudflare::agent();
-
-    status(tx, "Latency…");
-    let latency = cloudflare::latency_samples(&agent, CLOUDFLARE_PINGS, stop)
-        .and_then(|s| latency_stats(&s).ok_or_else(|| "no reply".to_string()));
-    let latency = if stopped(stop) {
-        Err(STOPPED.to_string())
-    } else {
-        latency
-    };
-
-    type Work<'a> = &'a (dyn Fn(Instant, &AtomicU64) -> Result<(), String> + Sync);
-    let throughput = |phase: Phase, name: &str, work: Work| -> Result<f64, String> {
-        if stopped(stop) {
-            return Err(STOPPED.to_string());
-        }
-        status(tx, format!("{name}…"));
-        let streams = usize::from(p.streams);
-        let (results, points) = run_phase(phase, streams, p.duration, tx, work);
-        if stopped(stop) {
-            return Err(STOPPED.to_string());
-        }
-        let ok = results.iter().filter(|r| r.is_ok()).count();
-        let first = results.into_iter().find_map(Result::err);
-        if ok == 0 {
-            return Err(first.unwrap_or_else(|| "every stream failed".to_string()));
-        }
-        if ok < streams {
-            // The number stays, but it is lower than the line can do.
-            let e = first.unwrap_or_else(|| "stream thread panicked".to_string());
-            status(
-                tx,
-                format!("{name}: {} of {streams} streams failed: {e}", streams - ok),
-            );
-        }
-        trimmed_bps(&points, RAMP_S).ok_or_else(|| "too short to measure".to_string())
-    };
-    let download = throughput(Phase::Download, "Download", &|deadline, counter| {
-        cloudflare::download(&agent, deadline, stop, counter)
-    });
-    let upload = throughput(Phase::Upload, "Upload", &|deadline, counter| {
-        cloudflare::upload(&agent, deadline, stop, counter)
-    });
-    finish(
-        tx,
-        cloudflare::SERVER.to_string(),
-        latency,
-        download,
-        upload,
-    )
 }
 
 /// Median and jitter of TCP connects to `addr`; one failed connect (5 s)
@@ -538,7 +459,7 @@ fn iperf_test_on(
             break;
         }
     }
-    finish(tx, server, Ok(latency), download, upload)
+    finish(tx, server, latency, download, upload)
 }
 
 #[cfg(test)]
@@ -585,18 +506,16 @@ mod tests {
         assert_eq!(trimmed_bps(&pts, RAMP_S), Some(100_000_000.0));
     }
 
-    fn params(method: Method, streams: u8, secs: u64) -> SpeedParams {
+    fn params(server: Option<String>, streams: u8, secs: u64) -> SpeedParams {
         SpeedParams {
-            method,
+            server,
             streams,
             duration: Duration::from_secs(secs),
         }
     }
 
-    fn custom(addr: SocketAddr) -> Method {
-        Method::Iperf3 {
-            server: Some(addr.to_string()),
-        }
+    fn custom(addr: SocketAddr) -> Option<String> {
+        Some(addr.to_string())
     }
 
     fn log_dir(name: &str) -> PathBuf {
@@ -629,7 +548,7 @@ mod tests {
         assert_eq!(r.server, addr.to_string());
         let csv = std::fs::read_to_string(&session.log_file).unwrap();
         assert_eq!(csv.lines().count(), 2);
-        assert!(csv.lines().nth(1).unwrap().contains(";iperf3;127.0.0.1:"));
+        assert!(csv.lines().nth(1).unwrap().contains(";127.0.0.1:"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -659,7 +578,7 @@ mod tests {
             .collect();
         let (tx, rx) = mpsc::channel();
         let stop = AtomicBool::new(false);
-        let p = params(Method::Iperf3 { server: None }, 1, 2);
+        let p = params(None, 1, 2);
         let r = iperf_test_on(&list, true, &p, &stop, &tx);
         let statuses = rx
             .try_iter()
@@ -720,7 +639,7 @@ mod tests {
         let dir = log_dir("bad");
         for (streams, secs) in [(0, 10), (17, 10), (4, 4), (4, 31)] {
             let (tx, _rx) = mpsc::channel();
-            let p = params(Method::Cloudflare, streams, secs);
+            let p = params(None, streams, secs);
             assert!(start(p, dir.to_str().unwrap(), tx).is_err());
         }
         assert!(!dir.exists());
@@ -728,10 +647,10 @@ mod tests {
 
     /// A full test through `start` (5 s per direction). Needs the internet:
     /// `cargo test --release -- --ignored real_speedtest --nocapture`
-    fn real(method: Method, streams: u8, name: &str) {
+    fn real(server: Option<String>, streams: u8, name: &str) {
         let dir = log_dir(name);
         let (tx, rx) = mpsc::channel();
-        let _session = start(params(method, streams, 5), dir.to_str().unwrap(), tx).unwrap();
+        let _session = start(params(server, streams, 5), dir.to_str().unwrap(), tx).unwrap();
         let r = wait_done(&rx, Duration::from_secs(180)).unwrap();
         let mbps = |b: Option<f64>| b.map_or("-".into(), |b| format!("{:.1}", b / 1e6));
         println!(
@@ -749,12 +668,6 @@ mod tests {
     #[test]
     #[ignore = "needs network access"]
     fn real_speedtest_iperf() {
-        real(Method::Iperf3 { server: None }, 4, "iperf");
-    }
-
-    #[test]
-    #[ignore = "needs network access"]
-    fn real_speedtest_cloudflare() {
-        real(Method::Cloudflare, 2, "cloudflare");
+        real(None, 4, "iperf");
     }
 }
