@@ -21,6 +21,7 @@ mod mtu_tab;
 mod netconfig_tab;
 mod packet_tab;
 mod ping_tab;
+mod publicip_tab;
 mod settings_tab;
 mod speedtest_tab;
 mod trace_tab;
@@ -31,6 +32,7 @@ use mtu_tab::MtuTab;
 use netconfig_tab::NetTab;
 use packet_tab::PacketTab;
 use ping_tab::PingTab;
+use publicip_tab::PublicIpTab;
 use settings_tab::SettingsTab;
 use speedtest_tab::SpeedTab;
 use trace_tab::TraceTab;
@@ -46,6 +48,7 @@ pub enum Event {
     Packet(String),
     /// A freshly gathered network configuration report.
     NetConfig(NetReport),
+    PublicIp(crate::publicip::PublicIpReport),
 }
 
 /// How long the settings must stay unchanged before they are written.
@@ -64,6 +67,7 @@ enum Tab {
     Arp,
     Packet,
     NetConfig,
+    PublicIp,
     Settings,
 }
 
@@ -407,6 +411,7 @@ pub struct RustyToolsApp {
     arp: ArpTab,
     packet: PacketTab,
     net: NetTab,
+    public_ip: PublicIpTab,
     settings: SettingsTab,
     /// Logo texture, built once from the rendered RGBA buffer.
     logo_tex: egui::TextureHandle,
@@ -445,6 +450,7 @@ impl RustyToolsApp {
             arp: ArpTab::default(),
             packet: PacketTab::default(),
             net: NetTab::default(),
+            public_ip: PublicIpTab::default(),
             settings: SettingsTab::default(),
             logo_tex,
         }
@@ -461,6 +467,7 @@ impl RustyToolsApp {
                 Event::Arp(ev) => self.arp.on_event(ev, &self.shared.tx),
                 Event::Packet(line) => self.packet.on_line(line),
                 Event::NetConfig(report) => self.net.on_report(report),
+                Event::PublicIp(report) => self.public_ip.on_report(report),
             }
         }
     }
@@ -475,6 +482,7 @@ impl RustyToolsApp {
             || self.arp.is_busy()
             || self.packet.is_running()
             || self.net.is_busy()
+            || self.public_ip.is_busy()
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -512,6 +520,7 @@ impl RustyToolsApp {
                     (Tab::Mtu, "📏", "MTU test"),
                     (Tab::Speed, "🚀", "Speedtest"),
                     (Tab::Dns, "🌐", "DNS"),
+                    (Tab::PublicIp, "🌍", "Public IP"),
                     (Tab::Packet, "📨", "Packet sender"),
                 ],
             ),
@@ -598,6 +607,7 @@ impl eframe::App for RustyToolsApp {
             Tab::Arp => self.arp.ui(ctx, shared),
             Tab::Packet => self.packet.ui(ctx, shared),
             Tab::NetConfig => self.net.ui(ctx, shared),
+            Tab::PublicIp => self.public_ip.ui(ctx, shared),
             Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
         if let Some(due_in) = self.shared.save_config(false) {

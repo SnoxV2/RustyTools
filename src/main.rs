@@ -12,6 +12,7 @@ mod mtu;
 mod netconfig;
 mod packet;
 mod ping;
+mod publicip;
 mod settings;
 mod speedtest;
 mod theme;

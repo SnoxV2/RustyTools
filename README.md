@@ -14,6 +14,7 @@ egui) for **Windows, macOS and Linux**.
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
 | 🚀 **Speedtest** | Download, upload and latency with iperf3: public French servers or your own. Latency under load (bufferbloat), UDP at a set rate (loss, jitter), both directions at once. Server mode tests between two PCs running RustyTools, nothing else to install. |
 | 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. |
+| 🌍 **Public IP** | The IPv4 and IPv6 the Internet sees (ipify), or any address: reverse DNS, operator and prefix (RIPEstat), network, registration country and abuse contact (RDAP), NAT or not. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
 | 🖧 **Network config** | Interfaces, DNS, gateways and routing table, exportable as a report. |
@@ -69,7 +70,8 @@ and `cargo test` on all three systems.
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop
   it when you are done.
 - **Privacy**: no telemetry, no update check; nothing is sent unless you start
-  a test.
+  a test. Public IP sends the address to ipify, 1.1.1.1/8.8.8.8, RIPEstat and
+  RDAP (rdap.org and the registry in charge).
 
 ## License
 

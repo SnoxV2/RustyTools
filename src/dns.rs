@@ -185,7 +185,7 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
 /// gives those the placeholder servers fec0:0:0:ffff::1-3. They never
 /// answer, so each one a query tried cost a 5 s timeout (5, 10, 15 s
 /// "system" lookups).
-fn system_resolver(opts: &ResolverOpts) -> Result<(Resolver, Vec<IpAddr>), String> {
+pub(crate) fn system_resolver(opts: &ResolverOpts) -> Result<(Resolver, Vec<IpAddr>), String> {
     let (config, system_opts) =
         hickory_resolver::system_conf::read_system_conf().map_err(|e| e.to_string())?;
     let ips = system_name_servers(&config);
