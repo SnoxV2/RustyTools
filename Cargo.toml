@@ -23,6 +23,8 @@ hickory-resolver = "0.24"
 mac_oui = { version = "0.4", features = ["with-db"] }
 socket2 = { version = "0.5", features = ["all"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Already built for rustls: SHA-256 of the update downloads.
+ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

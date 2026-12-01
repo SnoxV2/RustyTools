@@ -18,9 +18,11 @@ mod settings;
 mod speedtest;
 mod theme;
 mod traceroute;
+mod update;
 mod util;
 
 fn main() -> eframe::Result<()> {
+    update::remove_previous();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             // 1440: the ping statistics table (11 columns) fits without clipping.

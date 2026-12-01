@@ -3142,6 +3142,7 @@ dependencies = [
  "mac_oui",
  "netdev",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "socket2 0.5.10",
