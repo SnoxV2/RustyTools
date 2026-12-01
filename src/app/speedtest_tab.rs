@@ -1,5 +1,6 @@
 //! Speedtest page: download, upload and latency through an iperf3 server.
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use eframe::egui;
@@ -14,6 +15,7 @@ use crate::{theme, util};
 
 /// `speed_server` value of the custom choice.
 const CUSTOM: &str = "custom";
+const ALL_IFACES: &str = "All interfaces";
 
 /// One finished test of this session.
 struct HistoryRow {
@@ -37,6 +39,8 @@ pub(super) struct SpeedTab {
     server_addrs: Vec<String>,
     served: Vec<String>,
     server_error: Option<String>,
+    /// Interface the server listens on, by name; `None` = all of them.
+    listen_iface: Option<String>,
 }
 
 impl SpeedTab {
@@ -276,23 +280,82 @@ impl SpeedTab {
                 shared.config_changed();
             }
         });
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Listen on:");
+                if ui
+                    .small_button("🔄")
+                    .on_hover_text("Refresh interface list")
+                    .clicked()
+                {
+                    shared.ifaces = super::gather_ifaces();
+                }
+            });
+        });
+        // Only interfaces with an IPv4 address: the server listens on IPv4.
+        let ifaces: Vec<_> = shared
+            .ifaces
+            .iter()
+            .filter_map(|c| {
+                let ip = c.source.addrs.iter().find(|a| a.is_ipv4())?;
+                Some((c.source.name.as_str(), c.label.as_str(), *ip))
+            })
+            .collect();
+        ui.add_enabled_ui(!running, |ui| {
+            let selected = match &self.listen_iface {
+                None => ALL_IFACES.to_string(),
+                Some(name) => ifaces
+                    .iter()
+                    .find(|c| c.0 == name)
+                    .map_or_else(|| format!("{name} (unavailable)"), |c| c.1.to_string()),
+            };
+            egui::ComboBox::from_id_salt("speed_listen")
+                .width(ui.available_width())
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.listen_iface, None, ALL_IFACES);
+                    for (name, label, _) in &ifaces {
+                        ui.selectable_value(&mut self.listen_iface, Some(name.to_string()), *label);
+                    }
+                });
+        });
         ui.add_space(6.0);
         if run_button(ui, running, "▶ Start server") {
             if let (true, Some(server)) = (running, &self.server) {
                 server.stop();
             } else {
+                let chosen: Result<Option<IpAddr>, String> = match &self.listen_iface {
+                    None => Ok(None),
+                    Some(name) => ifaces
+                        .iter()
+                        .find(|c| c.0 == name)
+                        .map(|c| Some(c.2))
+                        .ok_or_else(|| {
+                            format!("Interface {name} is no longer available: choose another one.")
+                        }),
+                };
                 let port = shared.config.speed_server_port;
-                match speedtest::start_server(port, shared.tx.clone()) {
-                    Ok(server) => {
+                let addr = |ip: IpAddr| match port {
+                    speedtest::IPERF_PORT => ip.to_string(),
+                    _ => format!("{ip}:{port}"),
+                };
+                let started = chosen.and_then(|ip| {
+                    let any = Ipv4Addr::UNSPECIFIED.into();
+                    speedtest::start_server(ip.unwrap_or(any), port, shared.tx.clone())
+                        .map(|server| (server, ip))
+                });
+                match started {
+                    Ok((server, ip)) => {
                         self.server = Some(server);
                         self.server_error = None;
-                        self.server_addrs = local_ipv4()
-                            .into_iter()
-                            .map(|(ip, name)| match port {
-                                speedtest::IPERF_PORT => format!("{ip}  ({name})"),
-                                _ => format!("{ip}:{port}  ({name})"),
-                            })
-                            .collect();
+                        // The address(es) the other PC can use.
+                        self.server_addrs = match ip {
+                            Some(ip) => vec![addr(ip)],
+                            None => local_ipv4()
+                                .into_iter()
+                                .map(|(ip, name)| format!("{}  ({name})", addr(ip.into())))
+                                .collect(),
+                        };
                     }
                     Err(e) => self.server_error = Some(e),
                 }
@@ -465,7 +528,7 @@ fn history_table(ui: &mut egui::Ui, rows: &[HistoryRow]) {
 }
 
 /// This PC's IPv4 addresses that another PC can reach, with the interface name.
-fn local_ipv4() -> Vec<(std::net::Ipv4Addr, String)> {
+fn local_ipv4() -> Vec<(Ipv4Addr, String)> {
     let mut out = Vec::new();
     for itf in netdev::get_interfaces() {
         if !itf.is_up() || itf.is_loopback() {

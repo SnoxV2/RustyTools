@@ -103,11 +103,15 @@ impl ServerSession {
     }
 }
 
-/// Server mode: serves iperf3 tests on `port` (IPv4, all interfaces) in a
-/// background thread, until stopped.
-pub fn start_server(port: u16, tx: Sender<Event>) -> Result<ServerSession, String> {
-    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
-        .map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
+/// Server mode: serves iperf3 tests on `ip:port` (0.0.0.0 = every IPv4
+/// interface) in a background thread, until stopped.
+pub fn start_server(
+    ip: std::net::IpAddr,
+    port: u16,
+    tx: Sender<Event>,
+) -> Result<ServerSession, String> {
+    let listener = std::net::TcpListener::bind((ip, port))
+        .map_err(|e| format!("Cannot listen on {}: {e}", host_port(&ip.to_string(), port)))?;
     let stop = Arc::new(AtomicBool::new(false));
     let handle = {
         let stop = stop.clone();
