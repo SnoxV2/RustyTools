@@ -62,6 +62,9 @@ and `cargo test` on all three systems.
 - **No admin rights needed** on Windows and macOS. On Linux, ping uses
   unprivileged ICMP when `net.ipv4.ping_group_range` allows it (the default on
   recent distributions), otherwise root or `setcap cap_net_raw+ep`.
+- **Windows firewall**: only the Speedtest server mode asks for access, since
+  it listens for the other PC (port 5201 by default). Every other tool only
+  sends and reads the replies.
 - **Logs**: every tool writes timestamped files to `Documents/RustyTools/logs`
   (changeable in Settings). Settings can also delete them, or remove every
   file RustyTools wrote and quit.
