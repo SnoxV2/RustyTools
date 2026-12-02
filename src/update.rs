@@ -105,7 +105,14 @@ fn parse_release(v: &Value, suffix: Option<&str>) -> Result<Release, String> {
     });
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
-        notes: v["body"].as_str().unwrap_or("").trim().to_string(),
+        // Shown as plain text: without the Markdown marks.
+        notes: v["body"]
+            .as_str()
+            .unwrap_or("")
+            .replace("## ", "")
+            .replace("**", "")
+            .trim()
+            .to_string(),
         page: v["html_url"].as_str().unwrap_or(RELEASES_PAGE).to_string(),
         asset,
     })
@@ -298,6 +305,8 @@ mod tests {
         );
         // No build for this system: check only.
         assert!(parse_release(&v, None).unwrap().asset.is_none());
+        let md = serde_json::json!({"tag_name": "v2.0.0", "body": "## New\n- **Home**: x"});
+        assert_eq!(parse_release(&md, None).unwrap().notes, "New\n- Home: x");
         assert!(parse_release(&serde_json::json!({"message": "Not Found"}), None).is_err());
     }
 
