@@ -1,10 +1,11 @@
-//! Settings page: log folder, log cleanup and "remove all traces".
+//! Settings page: updates, log folder, log cleanup and "remove all traces".
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
-use super::Shared;
+use super::{Event, Shared};
+use crate::update::{self, Release, UpdateEvent};
 use crate::{settings, theme, util};
 
 #[derive(Default)]
@@ -14,9 +15,145 @@ pub(super) struct SettingsTab {
     /// "Remove all traces and quit" two-step confirmation.
     wipe_confirm: bool,
     message: Option<String>,
+    /// The latest release, once checked.
+    release: Option<Release>,
+    /// "Checking…" or "Installing…" while the update thread works.
+    update_busy: Option<&'static str>,
+    update_error: Option<String>,
+    /// The updated program, to start in place of this one.
+    restart: Option<PathBuf>,
 }
 
 impl SettingsTab {
+    pub(super) fn on_update(&mut self, ev: UpdateEvent) {
+        self.update_busy = None;
+        match ev {
+            UpdateEvent::Checked(Ok(release)) => self.release = Some(release),
+            UpdateEvent::Installed(Ok(exe)) => self.restart = Some(exe),
+            UpdateEvent::Checked(Err(e)) | UpdateEvent::Installed(Err(e)) => {
+                self.update_error = Some(e)
+            }
+        }
+    }
+
+    /// After an install: saves the settings, starts the new program and
+    /// closes this one.
+    pub(super) fn restart_if_updated(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        let Some(exe) = self.restart.take() else {
+            return;
+        };
+        shared.save_config(true);
+        match std::process::Command::new(&exe).spawn() {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => {
+                self.update_error = Some(format!(
+                    "Updated, but the new version did not start ({e}): restart RustyTools."
+                ))
+            }
+        }
+    }
+
+    /// Runs `work` in a thread; its event wakes the window when it is done.
+    fn update_task(
+        &mut self,
+        label: &'static str,
+        ctx: &egui::Context,
+        shared: &Shared,
+        work: impl FnOnce() -> UpdateEvent + Send + 'static,
+    ) {
+        self.update_busy = Some(label);
+        self.update_error = None;
+        let (tx, ctx) = (shared.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Update(work()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, shared: &Shared, busy: bool) {
+        ui.label(egui::RichText::new("Updates").strong());
+        let idle = self.update_busy.is_none();
+        ui.horizontal(|ui| {
+            ui.label(format!("Installed version: v{}", update::CURRENT));
+            if ui
+                .add_enabled(idle, egui::Button::new("🔄 Check for updates"))
+                .clicked()
+            {
+                self.update_task("Checking…", ctx, shared, || {
+                    UpdateEvent::Checked(update::check())
+                });
+            }
+            if let Some(label) = self.update_busy {
+                ui.spinner();
+                ui.label(label);
+            }
+        });
+        let mut install = false;
+        if let Some(r) = &self.release {
+            ui.add_space(4.0);
+            if !r.is_newer() {
+                ui.colored_label(
+                    theme::OK,
+                    format!("You have the latest version (v{}).", r.version),
+                );
+            } else {
+                ui.colored_label(
+                    theme::ACCENT,
+                    format!("Version v{} is available.", r.version),
+                );
+                if !r.notes.is_empty() {
+                    egui::CollapsingHeader::new("What's new")
+                        .id_salt("update_notes")
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| ui.label(&r.notes));
+                        });
+                }
+                ui.horizontal(|ui| {
+                    if r.asset.is_some() {
+                        // A development build would replace itself with a release.
+                        let allowed = !cfg!(debug_assertions);
+                        install = ui
+                            .add_enabled(
+                                allowed && !busy && idle,
+                                egui::Button::new("⬇ Install and restart"),
+                            )
+                            .on_disabled_hover_text(if allowed {
+                                "Stop the running sessions first"
+                            } else {
+                                "Off in development builds"
+                            })
+                            .clicked();
+                    }
+                    if ui.button("Open download page").clicked() {
+                        // Also opens web addresses, in the default browser.
+                        util::open_in_file_manager(Path::new(&r.page));
+                    }
+                });
+                if r.asset.is_none() {
+                    ui.weak("No ready-made build for this system: update from the source code.");
+                }
+            }
+        }
+        if install {
+            if let Some(asset) = self.release.take().and_then(|r| r.asset) {
+                self.update_task("Installing…", ctx, shared, move || {
+                    UpdateEvent::Installed(update::install(&asset))
+                });
+            }
+        }
+        if let Some(e) = &self.update_error {
+            ui.add_space(4.0);
+            ui.colored_label(theme::DANGER, e);
+        }
+        ui.weak(
+            "Checks api.github.com only when you click. Install downloads this system's \
+             build from GitHub, checks it against the SHA-256 GitHub publishes, replaces \
+             this program and restarts it.",
+        );
+    }
+
     /// `busy`: a session is running and keeps its log files open, so
     /// deleting logs must wait for it to end.
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared, busy: bool) {
@@ -26,6 +163,11 @@ impl SettingsTab {
                 ui.add_space(4.0);
                 ui.heading("Settings");
                 ui.add_space(10.0);
+                self.update_ui(ui, ctx, shared, busy);
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
                 self.log_folder_ui(ui, shared);
 
                 ui.add_space(16.0);

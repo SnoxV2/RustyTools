@@ -86,11 +86,8 @@ fn dns() -> Result<(IpAddr, Duration), String> {
     let (resolver, _) = crate::dns::system_resolver(&opts)?;
     let started = Instant::now();
     let answer = resolver.lookup_ip(DNS_PROBE).map_err(|e| e.to_string())?;
-    let ip = answer
-        .iter()
-        .find(IpAddr::is_ipv4)
-        .or_else(|| answer.iter().next());
-    Ok((ip.ok_or("no address in the answer")?, started.elapsed()))
+    let ip = answer.iter().find(|ip| ip.is_ipv4()).or(answer.first());
+    Ok((*ip.ok_or("no address in the answer")?, started.elapsed()))
 }
 
 fn iface(itf: netdev::Interface) -> Iface {

@@ -1,7 +1,5 @@
 //! Embeds the Windows version resource into rustytools.exe: product name,
-//! version and description show in Explorer's file properties, and
-//! SignPath requires them on signed binaries (product name = project name,
-//! same product version across the build).
+//! version and description show in Explorer's file properties.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

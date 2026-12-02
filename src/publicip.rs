@@ -5,11 +5,10 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use hickory_resolver::config::{NameServerConfigGroup, ResolverConfig, ResolverOpts};
-use hickory_resolver::error::{ResolveError, ResolveErrorKind};
-use hickory_resolver::Resolver;
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use serde_json::Value;
 
+use crate::dns::Resolver;
 use crate::util;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,7 +62,7 @@ pub fn lookup(target: Option<IpAddr>) -> PublicIpReport {
     // Public resolvers first: the router's DNS often answers the reverse of
     // our own IPv6 with this PC's local name. The system one is the fallback
     // for networks that block outside DNS.
-    let public = NameServerConfigGroup::from_ips_clear(&PUBLIC_DNS, 53, true);
+    let public = PUBLIC_DNS.map(NameServerConfig::udp_and_tcp).to_vec();
     let mut resolvers: Vec<Resolver> = Resolver::new(
         ResolverConfig::from_parts(None, vec![], public),
         opts.clone(),
@@ -194,19 +193,15 @@ fn ptr(resolvers: &[Resolver], ip: IpAddr) -> Result<String, String> {
     for r in resolvers {
         match r.reverse_lookup(ip) {
             Ok(names) => {
-                let name = names.iter().next().ok_or("none")?.to_string();
+                let name = names.first().ok_or("none")?;
                 return Ok(name.trim_end_matches('.').to_string());
             }
-            Err(e) if is_no_record(&e) => return Err("none".to_string()),
+            Err(e) if crate::dns::is_no_records(&e) => return Err("none".to_string()),
             // This resolver failed (blocked, timeout): try the next one.
             Err(e) => error = e.to_string(),
         }
     }
     Err(error)
-}
-
-fn is_no_record(e: &ResolveError) -> bool {
-    matches!(e.kind(), ResolveErrorKind::NoRecordsFound { .. })
 }
 
 /// The AS that announces the address in BGP, from the RIPE NCC's RIPEstat

@@ -34,10 +34,9 @@ Windows and macOS builds are on the
 [releases page](https://github.com/SnoxV2/RustyTools/releases). Linux: build
 from source.
 
-[Code signing policy](CODE_SIGNING_POLICY.md): Windows signing is being set
-up — free code signing provided by [SignPath.io](https://about.signpath.io),
-certificate by [SignPath Foundation](https://signpath.org). The macOS build is
-not signed: right-click it and choose **Open** the first time.
+The builds are not signed: on Windows, SmartScreen may ask for confirmation
+(**More info**, then **Run anyway**); on macOS, right-click the file and
+choose **Open** the first time.
 
 ## Build
 
@@ -63,6 +62,9 @@ and `cargo test` on all three systems.
 - **No admin rights needed** on Windows and macOS. On Linux, ping uses
   unprivileged ICMP when `net.ipv4.ping_group_range` allows it (the default on
   recent distributions), otherwise root or `setcap cap_net_raw+ep`.
+- **Windows firewall**: only the Speedtest server mode asks for access, since
+  it listens for the other PC (port 5201 by default). Every other tool only
+  sends and reads the replies.
 - **Logs**: every tool writes timestamped files to `Documents/RustyTools/logs`
   (changeable in Settings). Settings can also delete them, or remove every
   file RustyTools wrote and quit.
@@ -70,8 +72,12 @@ and `cargo test` on all three systems.
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop
   it when you are done.
-- **Privacy**: no telemetry, no update check. At startup the Home page opens a
-  TCP connection to 1.1.1.1 (8.8.8.8 if it fails) and resolves
+- **Updates**: Settings > **Check for updates** compares with the latest
+  GitHub release. On Windows and macOS, **Install and restart** downloads it,
+  checks it against the SHA-256 GitHub publishes, replaces the program and
+  restarts it (the program's folder must be writable).
+- **Privacy**: no telemetry, no automatic update check. At startup the Home
+  page opens a TCP connection to 1.1.1.1 (8.8.8.8 if it fails) and resolves
   one.one.one.one; nothing else is sent unless you start a test. Public IP
   sends the address to ipify, 1.1.1.1/8.8.8.8, RIPEstat and RDAP (rdap.org
   and the registry in charge).

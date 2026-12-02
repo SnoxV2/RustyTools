@@ -52,6 +52,7 @@ pub enum Event {
     NetConfig(NetReport),
     PublicIp(crate::publicip::PublicIpReport),
     Home(crate::home::HomeReport),
+    Update(crate::update::UpdateEvent),
 }
 
 /// How long the settings must stay unchanged before they are written.
@@ -475,6 +476,7 @@ impl RustyToolsApp {
                 Event::NetConfig(report) => self.net.on_report(report),
                 Event::PublicIp(report) => self.public_ip.on_report(report),
                 Event::Home(report) => self.home.on_report(report),
+                Event::Update(ev) => self.settings.on_update(ev),
             }
         }
     }
@@ -606,6 +608,7 @@ impl eframe::App for RustyToolsApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        self.settings.restart_if_updated(ctx, &mut self.shared);
         self.nav_rail(ctx);
 
         let busy = self.busy();

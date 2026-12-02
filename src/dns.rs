@@ -12,11 +12,10 @@ use std::time::{Duration, Instant};
 
 use std::net::SocketAddr;
 
-use hickory_resolver::config::{
-    NameServerConfig, NameServerConfigGroup, Protocol, ResolverConfig, ResolverOpts,
-};
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::rr::RecordType;
-use hickory_resolver::Resolver;
 
 use crate::app::Event;
 use crate::util;
@@ -38,6 +37,67 @@ pub enum DnsEvent {
     SystemServers(Vec<IpAddr>),
     Answer(DnsAnswer),
     Done,
+}
+
+/// A blocking DNS resolver. hickory 0.26 is async only: each resolver owns
+/// a small runtime that runs its queries to completion, so the rest of the
+/// app stays blocking.
+pub(crate) struct Resolver {
+    runtime: tokio::runtime::Runtime,
+    inner: hickory_resolver::TokioResolver,
+}
+
+impl Resolver {
+    pub(crate) fn new(config: ResolverConfig, mut opts: ResolverOpts) -> Result<Self, String> {
+        // By default hickory binds a random UDP port of its own choosing, and
+        // Windows asks whether to let a program through the firewall the
+        // first time it does that. With the port left to the OS it never
+        // asks: only the Speedtest server mode, which listens, needs that.
+        opts.os_port_selection = true;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let inner = {
+            let _in_runtime = runtime.enter();
+            hickory_resolver::Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+                .with_options(opts)
+                .build()
+                .map_err(|e| e.to_string())?
+        };
+        Ok(Resolver { runtime, inner })
+    }
+
+    pub(crate) fn lookup(&self, name: &str, rtype: RecordType) -> Result<Vec<String>, NetError> {
+        let answer = self.runtime.block_on(self.inner.lookup(name, rtype))?;
+        Ok(answer
+            .answers()
+            .iter()
+            .map(|r| r.data.to_string())
+            .collect())
+    }
+
+    pub(crate) fn reverse_lookup(&self, ip: IpAddr) -> Result<Vec<String>, NetError> {
+        let answer = self.runtime.block_on(self.inner.reverse_lookup(ip))?;
+        Ok(answer
+            .answers()
+            .iter()
+            .map(|r| r.data.to_string())
+            .collect())
+    }
+
+    pub(crate) fn lookup_ip(&self, name: &str) -> Result<Vec<IpAddr>, NetError> {
+        Ok(self
+            .runtime
+            .block_on(self.inner.lookup_ip(name))?
+            .iter()
+            .collect())
+    }
+}
+
+/// The name exists but has no record of the asked type, or does not exist.
+pub(crate) fn is_no_records(e: &NetError) -> bool {
+    matches!(e, NetError::Dns(DnsError::NoRecordsFound(_)))
 }
 
 /// What to resolve, and with which servers.
@@ -111,14 +171,11 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
                     continue;
                 }
             };
-            let mut group = NameServerConfigGroup::new();
-            for protocol in [Protocol::Udp, Protocol::Tcp] {
-                let mut ns = NameServerConfig::new(SocketAddr::new(ip, 53), protocol);
-                ns.trust_negative_responses = true;
-                ns.bind_addr = bind_addr;
-                group.push(ns);
+            let mut ns = NameServerConfig::udp_and_tcp(ip);
+            for conn in &mut ns.connections {
+                conn.bind_addr = bind_addr;
             }
-            let config = ResolverConfig::from_parts(None, Vec::new(), group);
+            let config = ResolverConfig::from_parts(None, Vec::new(), vec![ns]);
             match Resolver::new(config, opts.clone()) {
                 Ok(r) => servers.push((ip.to_string(), r)),
                 Err(e) => setup_error(&mut file, &tx, &rtype, &ip.to_string(), e.to_string()),
@@ -133,16 +190,12 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
                 let (effective_type, result) = match target.parse::<IpAddr>() {
                     Ok(ip) => (
                         "PTR".to_string(),
-                        resolver
-                            .reverse_lookup(ip)
-                            .map(|l| l.iter().map(|n| n.to_string()).collect::<Vec<_>>())
-                            .map_err(|e| e.to_string()),
+                        resolver.reverse_lookup(ip).map_err(|e| e.to_string()),
                     ),
                     Err(_) => (
                         rtype.clone(),
                         resolver
                             .lookup(target.as_str(), record_type)
-                            .map(|l| l.iter().map(|r| r.to_string()).collect::<Vec<_>>())
                             .map_err(|e| e.to_string()),
                     ),
                 };
@@ -192,18 +245,16 @@ pub(crate) fn system_resolver(opts: &ResolverOpts) -> Result<(Resolver, Vec<IpAd
     if ips.is_empty() {
         return Err("no DNS server configured on an active interface".to_string());
     }
-    let mut group = NameServerConfigGroup::new();
-    for ip in &ips {
-        for protocol in [Protocol::Udp, Protocol::Tcp] {
-            group.push(NameServerConfig::new(SocketAddr::new(*ip, 53), protocol));
-        }
-    }
+    let servers = ips
+        .iter()
+        .map(|ip| NameServerConfig::udp_and_tcp(*ip))
+        .collect();
     let config =
-        ResolverConfig::from_parts(config.domain().cloned(), config.search().to_vec(), group);
+        ResolverConfig::from_parts(config.domain().cloned(), config.search().to_vec(), servers);
     let mut opts = opts.clone();
-    opts.rotate = system_opts.rotate;
+    opts.server_ordering_strategy = system_opts.server_ordering_strategy;
     opts.ndots = system_opts.ndots;
-    let resolver = Resolver::new(config, opts).map_err(|e| e.to_string())?;
+    let resolver = Resolver::new(config, opts)?;
     Ok((resolver, ips))
 }
 
@@ -230,7 +281,7 @@ fn system_name_servers(_config: &ResolverConfig) -> Vec<IpAddr> {
 fn system_name_servers(config: &ResolverConfig) -> Vec<IpAddr> {
     let mut ips = Vec::new();
     for ns in config.name_servers() {
-        let ip = ns.socket_addr.ip();
+        let ip = ns.ip;
         if is_real_dns_server(&ip) && !ips.contains(&ip) {
             ips.push(ip);
         }
@@ -309,10 +360,7 @@ mod tests {
             let started = Instant::now();
             let answer = resolver.lookup(name, RecordType::A);
             let took = started.elapsed();
-            eprintln!(
-                "{name}: {took:?} {:?}",
-                answer.as_ref().map(|l| l.iter().count())
-            );
+            eprintln!("{name}: {took:?} {answer:?}");
             assert!(answer.is_ok(), "{name}: {answer:?}");
             assert!(took < Duration::from_secs(2), "{name} took {took:?}");
         }
