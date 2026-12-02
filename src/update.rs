@@ -19,12 +19,13 @@ const ASSET_SUFFIX: Option<&str> = Some("-macos-universal.zip");
 #[cfg(not(any(windows, target_os = "macos")))]
 const ASSET_SUFFIX: Option<&str> = None;
 
-/// The program inside the zip. Windows paths ignore case: the updater of
-/// 1.5.0, which looks for rustytools.exe, still finds it.
+/// The program inside the zip. Windows and macOS (APFS by default) paths
+/// ignore case: the updater of 1.5.0, which looks for rustytools.exe or
+/// rustytools, still finds it.
 #[cfg(windows)]
 const BIN_NAME: &str = "RustyTools.exe";
 #[cfg(not(windows))]
-const BIN_NAME: &str = "rustytools";
+const BIN_NAME: &str = "RustyTools";
 
 pub struct Asset {
     name: String,

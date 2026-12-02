@@ -38,10 +38,10 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-          lipo -create -output rustytools \
+          lipo -create -output RustyTools \
             target/aarch64-apple-darwin/release/rustytools \
             target/x86_64-apple-darwin/release/rustytools
-          zip "rustytools-${{ github.ref_name }}-macos-universal.zip" rustytools
+          zip "rustytools-${{ github.ref_name }}-macos-universal.zip" RustyTools
 
       - uses: actions/upload-artifact@v7
         with:
