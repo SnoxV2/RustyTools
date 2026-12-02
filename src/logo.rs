@@ -128,3 +128,79 @@ fn blend(buf: &mut [u8], size: u32, x: u32, y: u32, color: [u8; 3], alpha: f32) 
     }
     buf[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
+
+/// The logo as a Windows .ico file (uncompressed 32-bit images), which
+/// build.rs embeds as the icon of RustyTools.exe.
+#[cfg(test)]
+fn windows_ico() -> Vec<u8> {
+    const SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+    let images: Vec<Vec<u8>> = SIZES
+        .iter()
+        .map(|&size| {
+            let rgba = render_rgba(size);
+            let mut dib = Vec::new();
+            // BITMAPINFOHEADER: the height counts the color rows and the mask.
+            for v in [40, size, size * 2] {
+                dib.extend_from_slice(&v.to_le_bytes());
+            }
+            dib.extend_from_slice(&1u16.to_le_bytes());
+            dib.extend_from_slice(&32u16.to_le_bytes());
+            dib.extend_from_slice(&[0; 24]);
+            // BGRA rows, bottom-up.
+            for y in (0..size).rev() {
+                for x in 0..size {
+                    let i = ((y * size + x) * 4) as usize;
+                    dib.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i], rgba[i + 3]]);
+                }
+            }
+            // AND mask, unused with an alpha channel: rows padded to 32 bits.
+            dib.resize(dib.len() + (size.div_ceil(32) * 4 * size) as usize, 0);
+            dib
+        })
+        .collect();
+
+    let mut ico = Vec::new();
+    for v in [0u16, 1, SIZES.len() as u16] {
+        ico.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut offset = 6 + 16 * SIZES.len() as u32;
+    for (size, image) in SIZES.iter().zip(&images) {
+        // 256 is written as 0 in the one-byte width and height.
+        let side = (*size % 256) as u8;
+        ico.extend_from_slice(&[side, side, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&(image.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += image.len() as u32;
+    }
+    for image in &images {
+        ico.extend_from_slice(image);
+    }
+    ico
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ICO_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/rustytools.ico");
+
+    /// The icon embedded in the exe must be the logo the app draws. Windows
+    /// only: the float rendering may differ by a bit on other CPUs.
+    #[cfg(windows)]
+    #[test]
+    fn the_exe_icon_is_the_logo() {
+        let committed = std::fs::read(ICO_PATH).expect("assets/rustytools.ico");
+        assert!(
+            committed == windows_ico(),
+            "the logo changed: run `cargo test -- --ignored write_windows_icon`"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes assets/rustytools.ico"]
+    fn write_windows_icon() {
+        std::fs::write(ICO_PATH, windows_ico()).unwrap();
+    }
+}
