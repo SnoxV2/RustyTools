@@ -30,3 +30,29 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+      # No test opens the window. These machines have no graphics card, like many
+      # virtual machines and servers: the app must start there too.
+      - name: The app opens its window (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked
+          $errors = New-TemporaryFile
+          $app = Start-Process target/debug/rustytools.exe -PassThru -RedirectStandardError $errors
+          $null = $app.Handle # keeps the exit code readable after the process ends
+          Start-Sleep 20
+          $app.Refresh()
+          Get-Content $errors
+          if ($app.HasExited) {
+            Write-Output "::error::The app closed by itself, exit code $($app.ExitCode)"
+            exit 1
+          }
+          $title = $app.MainWindowTitle
+          Stop-Process -Id $app.Id
+          # An error message box also counts as a window: check the title.
+          if ($title -notlike 'RustyTools*Network Diagnostics') {
+            Write-Output "::error::The app is running but its window is '$title'"
+            exit 1
+          }
+          Write-Output "Window open: $title"
