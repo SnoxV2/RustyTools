@@ -1,5 +1,5 @@
-"""Sends files to VirusTotal and reports what its antivirus engines and
-sandboxes say: `VT_API_KEY=... python3 virustotal.py FILE...`
+"""Sends files to VirusTotal and reports what its antivirus engines, sandboxes
+and community say: `VT_API_KEY=... python3 virustotal.py FILE...`
 
 Writes a summary to the GitHub job page and the raw answers to vt-reports/.
 A detection is a warning, not a failure: one engine out of 70 flagging an
@@ -93,14 +93,15 @@ def antivirus_lines(path, digest, report):
     return lines
 
 
+def section(title, found):
+    found = sorted({" ".join(x.split()).replace("`", "'") for x in found})
+    return [f"**{title}**", ""] + [f"- `{x}`" for x in found[:40]] + [""] if found else []
+
+
 def sandbox_lines(report):
     runs = [run["attributes"] for run in (report or {}).get("data", [])]
     if not runs:
         return ["No sandbox report yet: see the Behavior tab of the link later.", ""]
-
-    def section(title, found):
-        found = sorted(set(found))
-        return [f"**{title}**", ""] + [f"- `{x}`" for x in found[:40]] + [""] if found else []
 
     def each(field):
         return [x for run in runs for x in run.get(field) or []]
@@ -114,13 +115,42 @@ def sandbox_lines(report):
             "MITRE ATT&CK techniques",
             [f"{t.get('id')} {t.get('signature_description')}" for t in each("mitre_attack_techniques")],
         )
-        + section(
-            "Sigma rules",
-            [f"{s.get('rule_level')}: {s.get('rule_title')}" for s in each("sigma_analysis_results")],
-        )
         + section("Processes started", each("processes_created"))
         + section("Names resolved", [d.get("hostname") or "?" for d in each("dns_lookups")])
     )
+
+
+def rule_lines(report):
+    """The community rules that match the file, with what triggered them."""
+    file = (report or {}).get("data", {}).get("attributes", {})
+    sigma = [
+        f"{rule.get('rule_level')}: {rule.get('rule_title')}: {context.get('values', 'no context')}"
+        for rule in file.get("sigma_analysis_results", [])
+        for context in rule.get("match_context") or [{}]
+    ]
+    yara = [f"{r.get('rule_name')}: {r.get('description')}" for r in file.get("crowdsourced_yara_results", [])]
+    ids = [f"{r.get('alert_severity')}: {r.get('rule_msg')}" for r in file.get("crowdsourced_ids_results", [])]
+    return (
+        section("Tags", file.get("tags", []))
+        + section("Sigma rules", sigma)
+        + section("YARA rules", yara)
+        + section("Network intrusion rules", ids)
+    )
+
+
+def contact_lines(title, report):
+    """Addresses seen in the sandboxes: the system's own traffic is in there too."""
+    found = []
+    for contact in (report or {}).get("data", []):
+        about = contact.get("attributes", {})
+        flagged = about.get("last_analysis_stats", {}).get("malicious", 0)
+        owner = about.get("as_owner") or about.get("registrar") or "unknown owner"
+        found.append(f"{contact['id']} ({owner}), flagged by {flagged}")
+    return section(title, found)
+
+
+def comment_lines(report):
+    return section("Comments", [c["attributes"]["text"] for c in (report or {}).get("data", [])])
 
 
 def main(paths):
@@ -148,6 +178,15 @@ def main(paths):
             report = call(f"{API}/files/{digest}/behaviours?limit=40")
             save(f"{path.name}.sandboxes.json", report)
             lines += sandbox_lines(report)
+            for name, url, to_lines in (
+                ("details", "", rule_lines),
+                ("domains", "/contacted_domains?limit=40", lambda r: contact_lines("Domains contacted", r)),
+                ("ips", "/contacted_ips?limit=40", lambda r: contact_lines("Addresses contacted", r)),
+                ("comments", "/comments?limit=40", comment_lines),
+            ):
+                report = call(f"{API}/files/{digest}{url}")
+                save(f"{path.name}.{name}.json", report)
+                lines += to_lines(report)
 
     summary = "\n".join(line for lines in sections for line in lines)
     print(summary)
