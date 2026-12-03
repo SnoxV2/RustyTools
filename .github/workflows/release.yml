@@ -67,3 +67,13 @@ jobs:
           # annotated tag so --notes-from-tag can read its message.
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           gh release create "$TAG" dist/*.zip --title "RustyTools $TAG" --notes-from-tag
+
+  virustotal:
+    needs: release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/virustotal.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      VT_API_KEY: ${{ secrets.VT_API_KEY }}
