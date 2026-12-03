@@ -22,6 +22,8 @@ mod update;
 mod util;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    load_dlls_from_system32_only();
     update::remove_previous();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -52,6 +54,19 @@ fn main() -> eframe::Result<()> {
             .show();
     }
     result
+}
+
+/// From here on, a DLL asked for by name only comes from System32, never from
+/// the folder of the exe (see build.rs for the ones loaded before).
+#[cfg(windows)]
+fn load_dlls_from_system32_only() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    // SAFETY: takes a flag, no pointer. It only fails on an invalid flag.
+    unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
 }
 
 /// DirectX 12 only (wgpu would also try Vulkan and OpenGL), on the most frugal

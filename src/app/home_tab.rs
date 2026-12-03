@@ -10,6 +10,9 @@ use crate::theme;
 
 /// Counted from the end of the previous check.
 const REFRESH_EVERY: Duration = Duration::from_secs(3);
+/// While another window is in use: a connection to the same address every 3 s
+/// for hours looks like malware calling home.
+const REFRESH_EVERY_IN_BACKGROUND: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct HomeTab {
@@ -44,9 +47,15 @@ impl HomeTab {
 
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
         // Only while the page is shown: ui() is not called on other pages.
-        let due = self.updated.map_or(Duration::ZERO, |t| {
-            REFRESH_EVERY.saturating_sub(t.elapsed())
-        });
+        // Coming back to the window repaints it, which checks again at once.
+        let every = if ctx.input(|i| i.focused) {
+            REFRESH_EVERY
+        } else {
+            REFRESH_EVERY_IN_BACKGROUND
+        };
+        let due = self
+            .updated
+            .map_or(Duration::ZERO, |t| every.saturating_sub(t.elapsed()));
         if due.is_zero() {
             self.refresh(shared, ctx);
         } else {
@@ -59,7 +68,7 @@ impl HomeTab {
                 ui.horizontal(|ui| {
                     ui.heading("This computer");
                     ui.add_space(12.0);
-                    ui.weak("updated every 3 s");
+                    ui.weak("updated every 3 s (30 s in the background)");
                 });
                 ui.add_space(10.0);
                 let Some(r) = &self.report else { return };

@@ -182,14 +182,15 @@ fn download(asset: &Asset) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Windows' own tar (bsdtar, since Windows 10 1803) reads zip files. By full
-/// path: Git's GNU tar, often first in PATH, does not.
+/// Windows' own tar (bsdtar, since Windows 10 1803) reads zip files. Git's GNU
+/// tar, often first in PATH, does not: os_command takes the one of Windows.
 #[cfg(windows)]
 fn unzip(zip: &Path, dir: &Path) -> Result<(), String> {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let tar = Path::new(&root).join("System32").join("tar.exe");
-    let mut cmd = crate::util::os_command(&tar.to_string_lossy());
-    run(cmd.arg("-xf").arg(zip).arg("-C").arg(dir))
+    run(crate::util::os_command("tar")
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(dir))
 }
 
 #[cfg(target_os = "macos")]
