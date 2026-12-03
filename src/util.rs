@@ -189,17 +189,29 @@ pub fn delete_log_dir(base: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds a system command without spawning a console window on Windows.
+/// Builds a system command. On Windows, without a console window and by full
+/// path: a bare name is looked up next to our exe first, so a `route.exe`
+/// planted in the Downloads folder would run.
+#[cfg(windows)]
 pub fn os_command(prog: &str) -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = Command::new(prog);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let mut path = Path::new(&root)
+        .join("System32")
+        .join(format!("{prog}.exe"));
+    if !path.is_file() {
+        // explorer.exe is one level up.
+        path = Path::new(&root).join(format!("{prog}.exe"));
     }
+    let mut cmd = Command::new(path);
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[cfg(not(windows))]
+pub fn os_command(prog: &str) -> Command {
+    Command::new(prog)
 }
 
 /// Runs a command and returns stdout+stderr as text, or an error message.
@@ -271,6 +283,18 @@ pub fn open_in_file_manager(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn system_commands_come_from_the_windows_folder() {
+        for prog in [
+            "arp", "route", "netstat", "ipconfig", "tracert", "tar", "explorer",
+        ] {
+            let cmd = os_command(prog);
+            let path = Path::new(cmd.get_program());
+            assert!(path.is_absolute() && path.is_file(), "{prog}: {path:?}");
+        }
+    }
 
     #[test]
     fn clear_log_files_keeps_foreign_files() {

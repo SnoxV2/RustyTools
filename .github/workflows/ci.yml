@@ -38,6 +38,10 @@ jobs:
         shell: pwsh
         run: |
           cargo build --locked
+          # DLLs planted next to the exe must not be loaded (see build.rs).
+          foreach ($dll in 'bcrypt', 'cryptbase', 'd3d12', 'dwmapi', 'dxgi', 'glu32', 'iphlpapi', 'opengl32', 'userenv', 'uxtheme', 'windowscodecs') {
+            Copy-Item "$env:SystemRoot/System32/$dll.dll" target/debug
+          }
           $errors = New-TemporaryFile
           $app = Start-Process target/debug/rustytools.exe -PassThru -RedirectStandardError $errors
           $null = $app.Handle # keeps the exit code readable after the process ends
@@ -49,10 +53,15 @@ jobs:
             exit 1
           }
           $title = $app.MainWindowTitle
+          $planted = $app.Modules | Where-Object FileName -like "$PWD	arget\debug\*.dll"
           Stop-Process -Id $app.Id
           # An error message box also counts as a window: check the title.
           if ($title -notlike 'RustyTools*Network Diagnostics') {
             Write-Output "::error::The app is running but its window is '$title'"
+            exit 1
+          }
+          if ($planted) {
+            Write-Output "::error::DLLs loaded from the folder of the exe: $($planted.ModuleName)"
             exit 1
           }
           Write-Output "Window open: $title"
