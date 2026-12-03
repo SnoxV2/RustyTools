@@ -3263,6 +3263,7 @@ dependencies = [
  "socket2 0.5.10",
  "tokio",
  "ureq",
+ "windows-registry",
  "winping",
  "winresource",
 ]

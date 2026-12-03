@@ -126,20 +126,23 @@ fn iface(itf: netdev::Interface) -> Iface {
 }
 
 /// Standard output of a system tool, None when it cannot run.
+#[cfg(not(windows))]
 fn stdout(prog: &str, args: &[&str]) -> Option<String> {
     let out = crate::util::os_command(prog).args(args).output().ok()?;
     Some(crate::util::decode_console(&out.stdout))
 }
 
 /// IPv4 addressing. Windows keeps it in the registry under the adapter
-/// GUID, which is netdev's interface name; `reg` prints the values the same
-/// way in every language.
+/// GUID, which is netdev's interface name.
 #[cfg(windows)]
 fn addressing(name: &str) -> Addressing {
-    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{name}");
-    match stdout("reg", &["query", &key]) {
-        Some(out) => parse_windows_registry(&out),
-        None => Addressing::Unknown,
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{name}");
+    match windows_registry::LOCAL_MACHINE.open(key) {
+        Ok(key) => windows_addressing(
+            key.get_u32("EnableDHCP").ok(),
+            key.get_string("DhcpServer").ok(),
+        ),
+        Err(_) => Addressing::Unknown,
     }
 }
 
@@ -168,21 +171,12 @@ fn addressing(_name: &str) -> Addressing {
     Addressing::Unknown
 }
 
-/// `reg query` output lines: "    EnableDHCP    REG_DWORD    0x1".
-#[cfg_attr(not(windows), allow(dead_code))]
-fn parse_windows_registry(out: &str) -> Addressing {
-    let value = |name: &str| {
-        out.lines().find_map(|line| {
-            let mut fields = line.split_whitespace();
-            (fields.next() == Some(name)).then(|| fields.nth(1).unwrap_or("").to_string())
-        })
-    };
-    match value("EnableDHCP").as_deref() {
+#[cfg(windows)]
+fn windows_addressing(enable_dhcp: Option<u32>, server: Option<String>) -> Addressing {
+    match enable_dhcp {
         // Without a lease yet, Windows writes 255.255.255.255 as the server.
-        Some("0x1") => Addressing::Dhcp(
-            value("DhcpServer").filter(|s| !s.is_empty() && s != "255.255.255.255"),
-        ),
-        Some("0x0") => Addressing::Static,
+        Some(1) => Addressing::Dhcp(server.filter(|s| !s.is_empty() && s != "255.255.255.255")),
+        Some(0) => Addressing::Static,
         _ => Addressing::Unknown,
     }
 }
@@ -191,20 +185,29 @@ fn parse_windows_registry(out: &str) -> Addressing {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn windows_registry_tells_dhcp_from_static() {
-        let dhcp = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\{943D}\r\n    EnableDHCP    REG_DWORD    0x1\r\n    DhcpServer    REG_SZ    192.168.1.254\r\n";
+        let server = |s: &str| Some(s.to_string());
         assert!(matches!(
-            parse_windows_registry(dhcp),
+            windows_addressing(Some(1), server("192.168.1.254")),
             Addressing::Dhcp(Some(s)) if s == "192.168.1.254"
         ));
-        let fixed =
-            "    EnableDHCP    REG_DWORD    0x0\r\n    IPAddress    REG_MULTI_SZ    10.0.0.5\r\n";
-        assert!(matches!(parse_windows_registry(fixed), Addressing::Static));
         assert!(matches!(
-            parse_windows_registry(
-                "ERROR: The system was unable to find the specified registry key or value."
-            ),
+            windows_addressing(Some(1), server("255.255.255.255")),
+            Addressing::Dhcp(None)
+        ));
+        // The server of an older lease stays in the registry.
+        assert!(matches!(
+            windows_addressing(Some(0), server("192.168.1.254")),
+            Addressing::Static
+        ));
+        assert!(matches!(
+            windows_addressing(None, None),
+            Addressing::Unknown
+        ));
+        assert!(matches!(
+            addressing("{no-such-adapter}"),
             Addressing::Unknown
         ));
     }

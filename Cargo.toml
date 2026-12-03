@@ -36,6 +36,8 @@ winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winping = "0.10"
+# Already built for hickory-resolver.
+windows-registry = "0.6"
 
 [profile.release]
 strip = true

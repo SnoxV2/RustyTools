@@ -1,0 +1,7 @@
+# Windows:
+# - crt-static: the Visual C++ runtime goes into the exe. Windows does not ship
+#   VCRUNTIME140.dll, and the exe would not start on a PC without it.
+# - control-flow-guard: Windows checks the target of indirect calls, which makes
+#   memory bugs harder to exploit.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]
