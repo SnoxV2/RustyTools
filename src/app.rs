@@ -602,6 +602,13 @@ impl eframe::App for RustyToolsApp {
     }
 
     /// A change made just before closing must not be lost to the save delay.
+    #[cfg(windows)]
+    fn on_exit(&mut self) {
+        self.shared.save_config(true);
+    }
+
+    /// Same as above: eframe adds a parameter with its OpenGL renderer.
+    #[cfg(not(windows))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shared.save_config(true);
     }

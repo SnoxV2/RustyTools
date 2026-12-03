@@ -30,11 +30,45 @@ fn main() -> eframe::Result<()> {
             // 540: the navigation rail needs ~520 px (Settings sits at its bottom).
             .with_min_inner_size([640.0, 540.0])
             .with_icon(logo::icon()),
+        #[cfg(windows)]
+        wgpu_options: directx12(),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "RustyTools — Network Diagnostics",
         options,
         Box::new(|cc| Ok(Box::new(app::RustyToolsApp::new(cc)))),
-    )
+    );
+    // Without a console, the error would close the app without a word.
+    #[cfg(windows)]
+    if let Err(e) = &result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("RustyTools error")
+            .set_description(format!(
+                "RustyTools cannot open its window:
+{e}"
+            ))
+            .show();
+    }
+    result
+}
+
+/// DirectX 12 only (wgpu would also try Vulkan and OpenGL), on the most frugal
+/// graphics card, or on Windows' software device when there is none. The
+/// default memory setting reserves large blocks, meant for games.
+#[cfg(windows)]
+fn directx12() -> eframe::egui_wgpu::WgpuConfiguration {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+    let device = setup.device_descriptor.clone();
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..device(adapter)
+    });
+    eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: setup.into(),
+        ..Default::default()
+    }
 }
