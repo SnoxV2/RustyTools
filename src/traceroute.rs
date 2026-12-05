@@ -2,9 +2,9 @@
 //! (unprivileged) and every responding hop is pinged continuously, so each
 //! hop gets live loss/latency statistics, like WinMTR or PingPlotter.
 //!
-//! - A hop is probed as soon as discovery prints it (and the destination
-//!   from the start): a slow discovery — `tracert` can take a minute and a
-//!   half when the end of the path is silent — no longer delays the stats.
+//! - Hops are listed as discovery prints them, but probing starts once the
+//!   path is complete, for every hop at the same time: each hop then has the
+//!   same number of probes, so their loss can be compared (#21).
 //! - Hop names are resolved in their own thread, without holding up probing.
 //! - The path is discovered again every `REDISCOVERY_INTERVAL`; a route
 //!   change updates the hop list, starts probing the new addresses and
@@ -202,10 +202,9 @@ fn target_worker(ctx: Arc<TargetCtx>, mut discovery_file: File, csv_file: File) 
     };
 
     let mut probers = Probers::new(&ctx, csv_file);
-    // The destination is known before the path: probe it from the start.
     let mut path: HopMap = BTreeMap::new();
     let mut infos = build_hop_infos(&path, target_ip);
-    probers.publish(&ctx, &infos);
+    show_hops(&ctx, &infos);
 
     ctx.status(format!(
         "discovering path (max {} hops)…",
@@ -217,12 +216,12 @@ fn target_worker(ctx: Arc<TargetCtx>, mut discovery_file: File, csv_file: File) 
         }
     }
 
-    // First discovery: every hop line updates the path and its probes.
+    // First discovery: every hop line updates the list, not yet probed.
     let first = discover(&ctx, target_ip, &mut discovery_file, &mut |hops| {
         let current = build_hop_infos(hops, target_ip);
         if current != infos {
             infos = current;
-            probers.publish(&ctx, &infos);
+            show_hops(&ctx, &infos);
         }
     });
     let rediscover = match first {
@@ -245,6 +244,9 @@ fn target_worker(ctx: Arc<TargetCtx>, mut discovery_file: File, csv_file: File) 
             true
         }
     };
+    if !ctx.stopped() {
+        probers.publish(&ctx, &infos);
+    }
 
     let mut next_discovery = Instant::now() + REDISCOVERY_INTERVAL;
     while !ctx.stopped() {
@@ -302,10 +304,7 @@ impl Probers {
     /// Shows `infos` as the current path and makes the probed addresses
     /// match it: new addresses start, the ones that left the path stop.
     fn publish(&mut self, ctx: &Arc<TargetCtx>, infos: &[HopInfo]) {
-        ctx.send(TraceEvent::Hops {
-            target: ctx.target.clone(),
-            hops: infos.to_vec(),
-        });
+        show_hops(ctx, infos);
 
         let mut hop_of = HashMap::new();
         for info in infos {
@@ -358,6 +357,14 @@ impl Probers {
         }
         // Dropping `names` ends the resolver thread after its current lookup.
     }
+}
+
+/// Shows `infos` as the current path, without changing what is probed.
+fn show_hops(ctx: &TargetCtx, infos: &[HopInfo]) {
+    ctx.send(TraceEvent::Hops {
+        target: ctx.target.clone(),
+        hops: infos.to_vec(),
+    });
 }
 
 fn hop_worker(
@@ -757,7 +764,7 @@ mod tests {
     /// `cargo test -- --ignored --nocapture live_trace`.
     #[test]
     #[ignore = "needs network access"]
-    fn live_trace_probes_during_discovery_and_stops_quickly() {
+    fn live_trace_probes_every_hop_together_and_stops_quickly() {
         let (tx, rx) = channel();
         let dir = std::env::temp_dir().join(format!("rt_live_trace_{}", std::process::id()));
         let params = TraceParams {
@@ -771,15 +778,17 @@ mod tests {
         let begun = Instant::now();
         let (mut first_sample, mut discovered) = (None, None);
         let (mut samples, mut names, mut hops) = (0, 0, 0);
+        let mut sent: HashMap<IpAddr, u32> = HashMap::new();
         while begun.elapsed() < Duration::from_secs(120) {
-            if discovered.is_some_and(|d: Duration| begun.elapsed() > d + Duration::from_secs(3)) {
+            if discovered.is_some_and(|d: Duration| begun.elapsed() > d + Duration::from_secs(5)) {
                 break;
             }
             let Ok(Event::Trace(ev)) = rx.recv_timeout(Duration::from_millis(100)) else {
                 continue;
             };
             match ev {
-                TraceEvent::Sample { .. } => {
+                TraceEvent::Sample { ip, .. } => {
+                    *sent.entry(ip).or_default() += 1;
                     samples += 1;
                     first_sample.get_or_insert(begun.elapsed());
                 }
@@ -800,14 +809,18 @@ mod tests {
         }
         eprintln!(
             "first sample {first_sample:?}, discovery {discovered:?}, {samples} samples, \
-             {hops} hops, {names} names, stopped in {:?}",
+             {hops} hops, {names} names, stopped in {:?}, probes per hop {sent:?}",
             stopping.elapsed()
         );
         assert!(!session.is_running(), "the session must stop within 5 s");
         let first = first_sample.expect("the destination must be probed");
-        if let Some(discovered) = discovered {
-            assert!(first < discovered, "probing must not wait for discovery");
-        }
+        let discovered = discovered.expect("the path must be discovered");
+        assert!(first >= discovered, "probing must wait for the whole path");
+        let (fewest, most) = (sent.values().min(), sent.values().max());
+        assert!(
+            most.unwrap() - fewest.unwrap() <= 1,
+            "every hop starts together"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
