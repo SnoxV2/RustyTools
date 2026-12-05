@@ -65,9 +65,10 @@ and `cargo test` on all three systems.
 - **Windows firewall**: only the Speedtest server mode asks for access, since
   it listens for the other PC (port 5201 by default). Every other tool only
   sends and reads the replies.
-- **Logs**: every tool writes timestamped files to `Documents/RustyTools/logs`
-  (changeable in Settings). Settings can also delete them, or remove every
-  file RustyTools wrote and quit.
+- **Logs**: every tool writes timestamped files to `%LOCALAPPDATA%\RustyTools\logs`
+  on Windows, `~/Library/Logs/RustyTools` on macOS and `~/.local/state/rustytools`
+  on Linux (changeable in Settings, which also opens the folder). Settings can
+  also delete them, or remove every file RustyTools wrote and quit.
 - **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop

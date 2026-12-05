@@ -72,10 +72,22 @@ impl Default for AppConfig {
     }
 }
 
+/// Where each system keeps application logs (#25). Configs saved before
+/// keep their Documents/RustyTools/logs until their config file is deleted.
 fn default_log_dir() -> String {
-    directories::UserDirs::new()
-        .and_then(|d| d.document_dir().map(|p| p.join("RustyTools").join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"))
+    let dirs = directories::BaseDirs::new();
+    #[cfg(windows)]
+    let dir = dirs.map(|d| d.data_local_dir().join("RustyTools").join("logs"));
+    #[cfg(target_os = "macos")]
+    let dir = dirs.map(|d| d.home_dir().join("Library").join("Logs").join("RustyTools"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let dir = dirs.map(|d| {
+        let state = d.state_dir().map(Path::to_path_buf);
+        state
+            .unwrap_or_else(|| d.home_dir().join(".local").join("state"))
+            .join("rustytools")
+    });
+    dir.unwrap_or_else(|| PathBuf::from("logs"))
         .to_string_lossy()
         .into_owned()
 }
@@ -131,12 +143,10 @@ impl AppConfig {
 /// non-recursive `remove_dir`, so a file we did not create is never touched.
 pub fn remove_traces(log_dir: &str) -> Result<(), String> {
     crate::util::delete_log_dir(log_dir)?;
-    // The default log folder is Documents/RustyTools/logs: drop the now-empty
-    // RustyTools folder too. A custom log folder's parent is not ours.
-    if log_dir.trim() == default_log_dir() {
-        if let Some(parent) = Path::new(log_dir.trim()).parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
+    // Default folders sit in a RustyTools folder (now AppData/Local, before
+    // Documents): drop it too once empty. A custom folder's parent is not ours.
+    if let Some(parent) = Path::new(log_dir.trim()).parent() {
+        remove_empty_app_dirs(parent);
     }
 
     let path = config_path();
