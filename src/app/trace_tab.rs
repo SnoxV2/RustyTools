@@ -245,7 +245,15 @@ fn target_table(ui: &mut egui::Ui, state: &TraceTargetState, running: bool) {
         .min_col_width(52.0)
         .show(ui, |ui| {
             for header in [
-                "Hop", "Host", "Loss", "Sent", "Last", "Avg", "Best", "Worst", "Jitter",
+                "Hop",
+                "Host",
+                "Loss",
+                "Received/Sent",
+                "Last",
+                "Avg",
+                "Best",
+                "Worst",
+                "Jitter",
             ] {
                 ui.strong(header);
             }
@@ -317,7 +325,7 @@ fn hop_row(
             ui.colored_label(loss_color(loss), format!("{loss:.1} %"));
         }
     }
-    ui.label(stats.sent.to_string());
+    ui.label(format!("{}/{}", stats.received, stats.sent));
     ui.label(fmt_ms_opt(stats.last_rtt));
     ui.label(fmt_ms_opt(stats.avg_rtt()));
     ui.label(fmt_ms_opt(stats.min_rtt));
