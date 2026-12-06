@@ -270,6 +270,19 @@ impl ConsoleTab {
             {
                 self.message = Some("Exporting logs…".to_string());
             }
+            if ui
+                .button("📂 Imports folder")
+                .on_hover_text(
+                    "Where imported PCs' zips are kept; a zip dropped there loads on Reload",
+                )
+                .clicked()
+            {
+                let dir = crate::logzip::imports_dir(&shared.config.log_dir);
+                match std::fs::create_dir_all(&dir) {
+                    Ok(()) => crate::util::open_in_file_manager(&dir),
+                    Err(e) => self.error = Some(format!("cannot open {}: {e}", dir.display())),
+                }
+            }
             if self.loading {
                 ui.spinner();
             }

@@ -265,6 +265,7 @@ impl SettingsTab {
                 ("mtu", "📏 MTU test"),
                 ("speedtest", "🚀 Speedtest"),
                 ("netconfig", "🖧 Network config"),
+                (util::IMPORTS, "📥 Imported PCs"),
             ] {
                 if ui.button(label).clicked() {
                     match util::ensure_log_dir(&shared.config.log_dir, sub) {
