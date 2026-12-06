@@ -359,6 +359,25 @@ fn classify(
     } else {
         "lost"
     };
+    // Stations that watched these targets then and kept reaching them: the
+    // targets were up, the fault is on the side of the stations that lost them.
+    let reached_by: Vec<u16> = (0..store.stations.len() as u16)
+        .filter(|s| shown(*s) && !targets.contains_key(s))
+        .filter(|s| {
+            let m = monitored(*s, false);
+            target_list.iter().any(|t| m.contains(t))
+        })
+        .collect();
+    let lost = names(&target_list);
+    let who = station_list(&stations);
+    let reachers = station_list(&reached_by);
+    let reach = if reached_by.len() == 1 {
+        "reaches"
+    } else {
+        "reach"
+    };
+    // Traceroute already places the fault: hops before it answer.
+    let mut hop_told = false;
     let (mut headline, mut explanation) = if never_answered {
         let hosts: Vec<u32> = target_list.iter().chain(&dns_list).copied().collect();
         ("Never answered".to_string(), format!(
@@ -379,15 +398,15 @@ fn classify(
             .collect();
         let pings_pass = who.iter().all(|s| !monitored(*s, false).is_empty());
         match (others.is_empty(), pings_pass) {
-            (true, true) => ("DNS service".to_string(), format!(
+            (true, true) => ("DNS resolution".to_string(), format!(
                 "Every DNS server fails from {} while pings pass: name resolution — DNS service, forwarder, or port 53 filtered",
                 station_list(&who)
             )),
-            (true, false) => ("DNS service or network".to_string(), format!(
+            (true, false) => ("DNS or network".to_string(), format!(
                 "Every DNS server fails from {}, no ping to compare: DNS service, port 53 filtering, or the network",
                 station_list(&who)
             )),
-            (false, _) => ("DNS server".to_string(), format!(
+            (false, _) => (format!("DNS server {}", names(&dns_list)), format!(
                 "DNS server {} fails from {} while {} {}: that server, or port 53 filtered on its path",
                 names(&dns_list),
                 station_list(&who),
@@ -397,51 +416,86 @@ fn classify(
         }
     } else {
         match scope {
-            Scope::AllTargetsManyStations => ("Shared segment".to_string(), format!(
-                "Every target {verb} from {} stations ({}) at once: fault on a segment they share — common uplink or core switch, firewall, WAN or provider link",
-                lost_all.len(),
-                station_list(&lost_all)
-            )),
-            Scope::AllTargetsOneStation => {
-                let only = strong[0];
-                let name = station_name(only);
-                // Blame the station's access only when another one was
-                // watching and stayed up.
-                let others_fine = (0..store.stations.len() as u16)
-                    .any(|s| s != only && shown(s) && !lost_all.contains(&s) && !monitored(s, false).is_empty());
-                if others_fine {
-                    (format!("{name}'s access"), format!(
-                        "Every target {verb} from {name} only, other stations fine: fault on {name}'s access — NIC, cable, switch port, VLAN or Wi-Fi"
+            Scope::AllTargetsManyStations => {
+                let lost_from = station_list(&lost_all);
+                if reached_by.is_empty() {
+                    (format!("Upstream of {lost_from}"), format!(
+                        "Every target {verb} from {lost_from} at once, no other station to compare: equipment they share (switch, router, firewall, WAN link) or the provider"
                     ))
                 } else {
-                    (format!("{name}'s access or upstream"), format!(
-                        "Every target {verb} from {name}, no other station to compare: fault on {name}'s access (NIC, cable, switch port, VLAN) or any segment upstream (switch, firewall, WAN). Import another station's logs to narrow it down"
+                    (format!("Network shared by {lost_from}"), format!(
+                        "Every target {verb} from {lost_from} at once while {reachers} still {reach} them, so the targets are up: fault on equipment {lost_from} share — their switch, router, firewall or WAN link"
                     ))
                 }
             }
-            Scope::SameTargetManyStations => ("Target or its path".to_string(), format!(
-                "{} {verb} from {} stations ({}) while their other targets answer: fault on the target or its path — host, its switch, a firewall rule, the remote site link",
-                names(&target_list),
-                stations.len(),
-                station_list(&stations)
-            )),
-            Scope::SomeTargetsOneStation => {
-                let s = stations[0];
-                let hit = targets.get(&s).cloned().unwrap_or_default();
-                if monitored(s, false).iter().any(|t| !hit.contains(t)) {
-                    (format!("Path from {}", station_name(s)), format!(
-                        "{} {verb} from {} only, its other targets answer: fault on the path from {} to it — route, firewall rule or ACL, remote host",
-                        names(&target_list),
-                        station_name(s),
-                        station_name(s)
+            Scope::AllTargetsOneStation => {
+                let only = strong[0];
+                let name = station_name(only);
+                let others: Vec<u16> = (0..store.stations.len() as u16)
+                    .filter(|s| {
+                        *s != only
+                            && shown(*s)
+                            && !lost_all.contains(s)
+                            && !monitored(*s, false).is_empty()
+                    })
+                    .collect();
+                match origin {
+                    Some((_, 1, ip)) => {
+                        hop_told = true;
+                        let ip = ip.map(|id| format!(" ({})", store.name(id))).unwrap_or_default();
+                        (format!("{name}'s connection (first hop down)"), format!(
+                            "Every target {verb} from {name} and the first hop{ip} does not answer either: {name}'s NIC, cable, switch port, VLAN or Wi-Fi, or its gateway"
+                        ))
+                    }
+                    Some((_, hop, ip)) => {
+                        hop_told = true;
+                        let ip = ip.map(|id| format!(" ({})", store.name(id))).unwrap_or_default();
+                        let last = hop - 1;
+                        let answering = if last == 1 {
+                            "hop 1 answers".to_string()
+                        } else {
+                            format!("hops 1 to {last} answer")
+                        };
+                        (format!("Past hop {last} from {name}"), format!(
+                            "Every target {verb} from {name}; traceroute: {answering}, loss starts at hop {hop}{ip}. {name}'s own connection works: fault on the link or router after hop {last} — WAN link, provider or next router"
+                        ))
+                    }
+                    None if !others.is_empty() => (format!("{name}'s connection"), format!(
+                        "Every target {verb} from {name} only while {} {}: {name}'s NIC, cable, switch port, VLAN, Wi-Fi or gateway",
+                        station_list(&others),
+                        if others.len() == 1 { "is fine" } else { "are fine" }
+                    )),
+                    None => (format!("{name}'s connection or upstream"), format!(
+                        "Every target {verb} from {name}, no other station to compare: {name}'s connection (NIC, cable, switch port, VLAN, Wi-Fi), its gateway, or anything upstream (firewall, WAN, provider). Import another station's logs to narrow it down"
+                    )),
+                }
+            }
+            Scope::SameTargetManyStations => {
+                if reached_by.is_empty() {
+                    (format!("{lost} or its network"), format!(
+                        "{lost} {verb} from {who} while their other targets answer: {lost} is down or unreachable on its side — the host, its switch, a firewall in front of it, the remote site link"
                     ))
                 } else {
-                    (format!("Target, path or {}'s access", station_name(s)), format!(
-                        "{} {verb} from {}, no other target to compare: the target, its path, or {}'s access",
-                        names(&target_list),
-                        station_name(s),
-                        station_name(s)
+                    (format!("Path from {who} to {lost}"), format!(
+                        "{lost} {verb} from {who} while {reachers} still {reach} it, so it is up: route, firewall rule or link on the path from {who}"
                     ))
+                }
+            }
+            Scope::SomeTargetsOneStation => {
+                let s = stations[0];
+                let name = station_name(s);
+                let hit = targets.get(&s).cloned().unwrap_or_default();
+                let others_answer = monitored(s, false).iter().any(|t| !hit.contains(t));
+                match (others_answer, reached_by.is_empty()) {
+                    (true, false) => (format!("Path from {name} to {lost}"), format!(
+                        "{lost} {verb} from {name} only: its other targets answer and {reachers} still {reach} {lost} — route, firewall rule or ACL between {name} and {lost}"
+                    )),
+                    (true, true) => (format!("{lost} or the path to it"), format!(
+                        "{lost} {verb} from {name} while its other targets answer, no other station watching it: the host, or the route or firewall rule toward it"
+                    )),
+                    (false, _) => (format!("{lost}, its path or {name}"), format!(
+                        "{lost} {verb} from {name}, nothing else to compare: the host, its path, or {name}'s connection"
+                    )),
                 }
             }
         }
@@ -449,12 +503,12 @@ fn classify(
     if !never_answered && !target_list.is_empty() && !dns_list.is_empty() {
         explanation.push_str("; DNS failed too");
     }
-    if let Some((_, hop, ip)) = origin {
+    if let Some((_, hop, ip)) = origin.filter(|_| !hop_told) {
         let ip = ip
             .map(|id| format!(" ({})", store.name(id)))
             .unwrap_or_default();
         explanation.push_str(&format!("; traceroute: loss starts at hop {hop}{ip}"));
-        headline.push_str(&format!(" · hop {hop}"));
+        headline.push_str(&format!(" · from hop {hop}"));
     }
     Incident {
         start_ms,
@@ -623,10 +677,7 @@ mod tests {
         two_targets(&mut store, "A", &[60], &[60]);
         two_targets(&mut store, "B", &[60], &[60]);
         let e = &run(&store)[0].explanation;
-        assert!(
-            e.contains("A, B") && e.contains("segment they share"),
-            "{e}"
-        );
+        assert!(e.contains("A, B") && e.contains("they share"), "{e}");
     }
 
     /// Ping files of one session (one file each), all probes lost, every
@@ -775,7 +826,7 @@ mod tests {
         assert_eq!(found[0].scope, Scope::AllTargetsOneStation);
         let e = &found[0].explanation;
         assert!(
-            e.contains("no other station to compare") && e.contains("access"),
+            e.contains("no other station to compare") && e.contains("connection"),
             "{e}"
         );
         assert!(!e.contains("Wi-Fi") || e.contains("switch"), "{e}");
@@ -849,7 +900,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope, Scope::SameTargetManyStations);
         let e = &found[0].explanation;
-        assert!(e.contains("8.8.8.8") && e.contains("firewall rule"), "{e}");
+        assert!(e.contains("8.8.8.8") && e.contains("firewall"), "{e}");
     }
 
     #[test]
@@ -921,39 +972,61 @@ mod tests {
 
     #[test]
     fn headlines_name_the_likely_place_in_a_few_words() {
-        let headline = |build: &dyn Fn(&mut Store)| {
-            let mut store = Store::default();
-            build(&mut store);
-            run(&store)[0].headline.clone()
-        };
         type Build<'a> = &'a dyn Fn(&mut Store);
-        let cases: [(Build, &str); 7] = [
+        let fine = |s: &mut Store, id: &str| two_targets(s, id, &[], &[]);
+        let cases: [(Build, &str); 11] = [
             (
                 &|s| {
                     two_targets(s, "A", &[60], &[60]);
                     two_targets(s, "B", &[60], &[60]);
                 },
-                "Shared segment",
+                "Upstream of A, B",
             ),
             (
                 &|s| {
                     two_targets(s, "A", &[60], &[60]);
-                    two_targets(s, "B", &[], &[]);
+                    two_targets(s, "B", &[60], &[60]);
+                    fine(s, "C");
                 },
-                "A's access",
+                "Network shared by A, B",
+            ),
+            (
+                &|s| {
+                    two_targets(s, "A", &[60], &[60]);
+                    fine(s, "B");
+                },
+                "A's connection",
             ),
             (
                 &|s| two_targets(s, "A", &[60], &[60]),
-                "A's access or upstream",
+                "A's connection or upstream",
             ),
             (
                 &|s| {
                     two_targets(s, "A", &[], &[60]);
                     two_targets(s, "B", &[], &[60]);
                 },
-                "Target or its path",
+                "8.8.8.8 or its network",
             ),
-            (&|s| two_targets(s, "A", &[], &[60]), "Path from A"),
+            (
+                &|s| {
+                    two_targets(s, "A", &[], &[60]);
+                    two_targets(s, "B", &[], &[60]);
+                    fine(s, "C");
+                },
+                "Path from A, B to 8.8.8.8",
+            ),
+            (
+                &|s| two_targets(s, "A", &[], &[60]),
+                "8.8.8.8 or the path to it",
+            ),
+            (
+                &|s| {
+                    two_targets(s, "A", &[], &[60]);
+                    fine(s, "B");
+                },
+                "Path from A to 8.8.8.8",
+            ),
             (
                 &|s| {
                     s.add_files(
@@ -970,12 +1043,44 @@ mod tests {
                         [ping("8.8.8.8", 0, lost_at(&[])), dnsmon(&["192.168.1.254"])].into_iter(),
                     )
                 },
-                "DNS server",
+                "DNS server 192.168.1.254",
+            ),
+            (
+                // The station loses everything, but traceroute shows hops 1
+                // and 2 answering: its own connection works.
+                &|s| {
+                    s.add_files(
+                        station("A"),
+                        [
+                            mtr(|hop, s| s == 60 && hop >= 3),
+                            ping("1.1.1.1", 0, lost_at(&[60])),
+                        ]
+                        .into_iter(),
+                    )
+                },
+                "Past hop 2 from A",
             ),
         ];
         for (build, expected) in cases {
             assert_eq!(headline(build), expected);
         }
+    }
+
+    fn headline(build: &dyn Fn(&mut Store)) -> String {
+        let mut store = Store::default();
+        build(&mut store);
+        run(&store)[0].headline.clone()
+    }
+
+    #[test]
+    fn a_first_hop_down_blames_the_station_connection() {
+        let h = headline(&|s| {
+            s.add_files(
+                station("A"),
+                [mtr(|_, s| s == 60), ping("1.1.1.1", 0, lost_at(&[60]))].into_iter(),
+            )
+        });
+        assert_eq!(h, "A's connection (first hop down)");
     }
 
     fn dnsmon(failing: &[&str]) -> (String, String, String) {
@@ -1085,7 +1190,7 @@ mod tests {
         let e = &found[0].explanation;
         assert!(e.contains("loss starts at hop 3 (10.0.0.3)"), "{e}");
         assert!(
-            found[0].headline.ends_with(" · hop 3"),
+            found[0].headline.ends_with(" · from hop 3"),
             "{}",
             found[0].headline
         );

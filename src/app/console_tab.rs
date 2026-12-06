@@ -28,8 +28,6 @@ enum Choice {
     Preset(usize),
     Custom,
     Around,
-    /// The period around a clicked incident, exact to the millisecond.
-    Range(Period),
 }
 
 /// Incidents listed; the rest (least severe) are counted.
@@ -40,7 +38,6 @@ struct ViewKey {
     generation: u64,
     period: Period,
     visible: Vec<bool>,
-    thresholds: (i64, u64, u64),
 }
 
 /// What the filtered timeline was computed from: recomputed when it changes.
@@ -83,7 +80,7 @@ pub(super) struct ConsoleTab {
     selected: Option<Incident>,
     view_key: Option<ViewKey>,
     /// Scroll the timeline to this time on the next frame (incident clicked).
-    scroll_to: Option<(Period, i64)>,
+    scroll_to: Option<i64>,
     message: Option<String>,
     error: Option<String>,
 }
@@ -218,9 +215,9 @@ impl ConsoleTab {
                     return;
                 };
                 if !ui.input(|i| i.pointer.any_down()) || self.view_key.is_none() {
-                    self.refresh_view(&store, period, shared);
+                    self.refresh_view(&store, period);
                 }
-                self.incidents_ui(ui, &store, shared);
+                self.incidents_ui(ui, &store);
                 ui.separator();
                 self.timeline_ui(ui, &store, period);
             });
@@ -418,9 +415,8 @@ impl ConsoleTab {
             }
             ui.separator();
             let typed = (self.custom_from.clone(), self.custom_to.clone());
-            let range_selected = matches!(self.choice, Choice::Range(_));
             if ui
-                .selectable_label(self.choice == Choice::Custom || range_selected, "From")
+                .selectable_label(self.choice == Choice::Custom, "From")
                 .clicked()
             {
                 self.choice = Choice::Custom;
@@ -467,7 +463,6 @@ impl ConsoleTab {
                     from_ms: from?,
                     to_ms: to?,
                 }),
-                Choice::Range(period) => Some(period),
                 Choice::Around => Some(console::around(
                     at?,
                     Duration::from_secs(u64::from(self.around_margin_min) * 60),
@@ -477,19 +472,13 @@ impl ConsoleTab {
         .inner
     }
 
-    /// Recomputes incidents and graphs when the store, period, stations or
-    /// thresholds change.
-    fn refresh_view(&mut self, store: &Store, period: Period, shared: &Shared) {
-        let t = thresholds(&shared.config);
+    /// Recomputes the incidents when the store, period or stations change.
+    fn refresh_view(&mut self, store: &Store, period: Period) {
+        let t = Thresholds::default();
         let key = ViewKey {
             generation: self.generation,
             period,
             visible: self.visible.clone(),
-            thresholds: (
-                t.window_ms,
-                t.spike_factor.to_bits(),
-                t.spike_min_ms.to_bits(),
-            ),
         };
         if self.view_key.as_ref() == Some(&key) {
             return;
@@ -498,30 +487,8 @@ impl ConsoleTab {
         self.view_key = Some(key);
     }
 
-    fn incidents_ui(&mut self, ui: &mut egui::Ui, store: &Store, shared: &mut Shared) {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("Incidents ({})", self.incidents.len()));
-            ui.add_space(12.0);
-            let cfg = &mut shared.config;
-            let mut changed = false;
-            ui.weak("grouped within");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.console_window_s).range(0.1..=60.0).speed(0.1).suffix(" s"))
-                .on_hover_text("Problems closer than this are one incident. Also covers the clock difference between two PCs.")
-                .changed();
-            ui.weak("· latency spike above");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.console_spike_factor).range(1.5..=20.0).speed(0.1).suffix("×"))
-                .changed();
-            ui.weak("the median of the minute before, and");
-            changed |= ui
-                .add(egui::DragValue::new(&mut cfg.console_spike_min_ms).range(1.0..=5000.0).suffix(" ms"))
-                .changed();
-            ui.weak("above it");
-            if changed {
-                shared.config_changed();
-            }
-        });
+    fn incidents_ui(&mut self, ui: &mut egui::Ui, store: &Store) {
+        ui.strong(format!("Incidents ({})", self.incidents.len()));
         if self.incidents.is_empty() {
             ui.weak("No incident in this period.");
             return;
@@ -638,23 +605,12 @@ impl ConsoleTab {
         } else {
             ui.weak("Click an incident for its explanation and the logs around it.");
         }
+        // The period stays: changing it would reorder the list under the
+        // pointer. The logs scroll to the incident instead.
         if let Some(i) = clicked {
             let inc = &self.incidents[i];
+            self.scroll_to = Some(inc.start_ms);
             self.selected = Some(inc.clone());
-            let margin = (inc.end_ms - inc.start_ms).max(5 * 60_000);
-            let fmt = |ms: i64| {
-                local_time(ms)
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                    .unwrap_or_default()
-            };
-            let period = Period {
-                from_ms: inc.start_ms - margin,
-                to_ms: inc.end_ms + margin,
-            };
-            self.custom_from = fmt(period.from_ms);
-            self.custom_to = fmt(period.to_ms);
-            self.choice = Choice::Range(period);
-            self.scroll_to = Some((period, inc.start_ms));
         }
     }
 
@@ -708,8 +664,7 @@ impl ConsoleTab {
         });
         let row_height = ui.spacing().interact_size.y;
         let mut area = egui::ScrollArea::both().id_salt("console_timeline");
-        // Only once the rows are those of the clicked incident's period.
-        if let Some((_, at)) = self.scroll_to.take_if(|(p, _)| *p == period) {
+        if let Some(at) = self.scroll_to.take() {
             let row = self
                 .rows
                 .partition_point(|&i| store.events[i as usize].at_ms < at);
@@ -762,14 +717,6 @@ fn load_key(shared: &Shared) -> (String, bool, String) {
         cfg.console_include_local,
         cfg.station_name(),
     )
-}
-
-fn thresholds(cfg: &crate::settings::AppConfig) -> Thresholds {
-    Thresholds {
-        window_ms: (cfg.console_window_s.max(0.1) * 1000.0) as i64,
-        spike_factor: f64::from(cfg.console_spike_factor),
-        spike_min_ms: f64::from(cfg.console_spike_min_ms),
-    }
 }
 
 /// One table row: a cell per width, the last cell takes the rest.
