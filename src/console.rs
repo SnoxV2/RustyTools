@@ -1,0 +1,346 @@
+//! Console: every log (this PC's and imported zips) on one UTC timeline.
+//! No UI here: `app/console_tab.rs` draws it.
+
+use std::collections::HashMap;
+
+use crate::logzip::StationInfo;
+
+mod parse;
+
+pub use parse::Fallback;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tool {
+    Ping,
+    Trace,
+    TraceDiscovery,
+    Dns,
+    DnsMonitor,
+    Arp,
+    Mtu,
+    Packet,
+    NetConfig,
+    Speedtest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Ping, traceroute hop or DNS monitoring answer.
+    Ok {
+        rtt_us: u32,
+    },
+    /// Ping or traceroute TIMEOUT / ERROR.
+    Lost,
+    TooBig,
+    DnsFail,
+    /// A line of a text log.
+    Text,
+}
+
+/// One line of a log, kept small: a week of pings is millions of them.
+#[derive(Clone, Debug)]
+pub struct LogEvent {
+    /// UTC, milliseconds since the epoch.
+    pub at_ms: i64,
+    /// Index in `Store::stations`.
+    pub station: u16,
+    pub tool: Tool,
+    /// Interned: ping or traceroute target, DNS server; "" for text logs.
+    pub target: u32,
+    /// Traceroute only.
+    pub hop: Option<u8>,
+    /// Traceroute: this hop is the target itself.
+    pub is_destination: bool,
+    pub kind: Kind,
+    /// An old timestamp without UTC offset.
+    pub approx_time: bool,
+    /// Interned message: text log line, error, DNS answer, hop address.
+    pub text: Option<u32>,
+}
+
+pub struct Station {
+    pub info: StationInfo,
+    /// This PC (its old logs are read in its own time zone).
+    pub local: bool,
+}
+
+#[derive(Default)]
+pub struct Store {
+    pub stations: Vec<Station>,
+    /// Sorted by `at_ms`.
+    pub events: Vec<LogEvent>,
+    names: Vec<String>,
+    ids: HashMap<String, u32>,
+}
+
+impl Store {
+    pub fn name(&self, id: u32) -> &str {
+        &self.names[id as usize]
+    }
+
+    /// Same text, same id, across stations: a target is matched by name.
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.ids.get(s) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(s.to_string());
+        self.ids.insert(s.to_string(), id);
+        id
+    }
+
+    fn push_text(&mut self, mut e: LogEvent, text: &str) {
+        e.text = Some(self.intern(text));
+        self.events.push(e);
+    }
+
+    /// Adds a station and its files: (subfolder, file name, content).
+    pub fn add_files(
+        &mut self,
+        station: Station,
+        files: impl Iterator<Item = (String, String, String)>,
+    ) {
+        let fallback = if station.local {
+            Fallback::Local
+        } else {
+            // A station that wrote no offset is read as UTC.
+            Fallback::Offset(
+                station
+                    .info
+                    .utc_offset
+                    .parse()
+                    .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap()),
+            )
+        };
+        let index = self.stations.len() as u16;
+        self.stations.push(station);
+        for (_sub, name, content) in files {
+            parse::parse_file(self, index, &name, &content, &fallback);
+        }
+        // Stable: lines of one file at the same millisecond keep their order.
+        self.events.sort_by_key(|e| e.at_ms);
+    }
+
+    /// This PC's logs. A missing folder is an empty store, not an error.
+    pub fn load_local(log_dir: &str, station: StationInfo) -> Store {
+        let files = crate::util::log_files(log_dir)
+            .into_iter()
+            .filter_map(|(sub, path)| {
+                let bytes = std::fs::read(&path).ok()?;
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                Some((
+                    sub.to_string(),
+                    name,
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ))
+            });
+        let mut store = Store::default();
+        store.add_files(
+            Station {
+                info: station,
+                local: true,
+            },
+            files,
+        );
+        store
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse::tests::utc_ms;
+    use super::*;
+
+    fn station(id: &str, offset: &str, local: bool) -> Station {
+        Station {
+            info: crate::logzip::StationInfo {
+                id: id.into(),
+                hostname: id.into(),
+                os: "windows".into(),
+                utc_offset: offset.into(),
+                version: "1.6.0".into(),
+                exported_utc: String::new(),
+            },
+            local,
+        }
+    }
+
+    fn file(sub: &str, name: &str, content: &str) -> (String, String, String) {
+        (sub.into(), name.into(), content.into())
+    }
+
+    #[test]
+    fn two_stations_in_different_zones_line_up() {
+        let mut store = Store::default();
+        let ping = |t: &str| {
+            format!("timestamp;target;ip;seq;status;rtt_ms;jitter_ms\n{t};8.8.8.8;8.8.8.8;1;TIMEOUT;;\n")
+        };
+        store.add_files(
+            station("A", "+01:00", false),
+            [file(
+                "ping",
+                "ping_a.csv",
+                &ping("2026-12-06 15:30:04.000 +01:00"),
+            )]
+            .into_iter(),
+        );
+        store.add_files(
+            station("B", "-05:00", false),
+            [file(
+                "ping",
+                "ping_b.csv",
+                &ping("2026-12-06 09:30:04.000 -05:00"),
+            )]
+            .into_iter(),
+        );
+        assert_eq!(store.events.len(), 2);
+        assert_eq!(store.events[0].at_ms, store.events[1].at_ms);
+        assert_eq!(store.events[0].at_ms, utc_ms(2026, 12, 6, 14, 30, 4, 0));
+        assert_eq!(
+            store.events[0].target, store.events[1].target,
+            "same target, same id"
+        );
+        // Old logs use the offset the station exported with.
+        store.add_files(
+            station("C", "-05:00", false),
+            [file("ping", "ping_c.csv", &ping("2026-12-06 09:30:05.000"))].into_iter(),
+        );
+        let c = store.events.last().unwrap();
+        assert_eq!(
+            (c.at_ms, c.approx_time),
+            (utc_ms(2026, 12, 6, 14, 30, 5, 0), true)
+        );
+    }
+
+    #[test]
+    fn a_cut_line_is_skipped_not_the_file() {
+        let mut store = Store::default();
+        let csv = "timestamp;target;ip;seq;status;rtt_ms;jitter_ms\n\
+            2026-12-06 15:30:01.000 +01:00;8.8.8.8;8.8.8.8;1;OK;12.000;\n\
+            2026-12-06 15:30:02.000 +01:00;8.8.8.8;8.8.8.8;2;OK;12.500;0.500\n\
+            2026-12-06 15:3\n\
+            2026-12-06 15:30:03.000 +01:00;8.8.8.8;8.8.8.8;3;OK;1\u{FFFD}.0;\n\
+            2026-12-06 15:30:04.000 +01:00;8.8.8.8;8.8.8.8;4;TIMEOUT;;\n";
+        store.add_files(
+            station("A", "+01:00", true),
+            [file("ping", "ping_a.csv", csv)].into_iter(),
+        );
+        assert_eq!(store.events.len(), 3);
+    }
+
+    #[test]
+    fn every_format_is_read() {
+        let mut store = Store::default();
+        let t = |s: u32| format!("2026-12-06 15:30:{s:02}.000 +01:00");
+        let files = [
+            file("ping", "ping_a.csv", &format!(
+                "timestamp;target;ip;seq;status;rtt_ms;jitter_ms\n\
+                 {};1.1.1.1;1.1.1.1;1;OK;10.500;\n{};1.1.1.1;1.1.1.1;2;TIMEOUT;;\n\
+                 {};1.1.1.1;1.1.1.1;3;TOO_BIG;;\n{};1.1.1.1;1.1.1.1;4;ERROR: no route;;\n",
+                t(1), t(2), t(3), t(4))),
+            file("traceroute", "mtr_a.csv", &format!(
+                "timestamp;target;hop;ip;seq;status;rtt_ms\n\
+                 {};8.8.8.8;1;192.168.1.254;1;OK;2.000\n{};8.8.8.8;3;8.8.8.8;1;TIMEOUT;\n",
+                t(5), t(6))),
+            file("dns", "dnsmon_a.csv", &format!(
+                "timestamp;server;type;query;status;rtt_ms;answer\n\
+                 {};8.8.8.8;A;google.fr;OK;17.000;1.2.3.4\n{};8.8.8.8;A;google.fr;TIMEOUT;3000.000;\n\
+                 {};192.168.1.254;A;google.fr;ERROR: refused;1.000;\n",
+                t(7), t(8), t(9))),
+            file("dns", "dns_a.log", &format!(
+                "[{}] server=system type=A query=google.fr (11.6 ms) -> 1.2.3.4\nsecond line\n",
+                t(10))),
+            file("traceroute", "discovery_a.log", &format!("[{}] --- path discovery ---\n", t(11))),
+        ];
+        store.add_files(station("A", "+01:00", true), files.into_iter());
+        let got: Vec<(Tool, Kind, Option<u8>, bool)> = store
+            .events
+            .iter()
+            .map(|e| (e.tool, e.kind, e.hop, e.is_destination))
+            .collect();
+        use Kind::*;
+        assert_eq!(
+            got,
+            vec![
+                (Tool::Ping, Ok { rtt_us: 10_500 }, None, false),
+                (Tool::Ping, Lost, None, false),
+                (Tool::Ping, TooBig, None, false),
+                (Tool::Ping, Lost, None, false),
+                (Tool::Trace, Ok { rtt_us: 2_000 }, Some(1), false),
+                (Tool::Trace, Lost, Some(3), true),
+                (Tool::DnsMonitor, Ok { rtt_us: 17_000 }, None, false),
+                (Tool::DnsMonitor, DnsFail, None, false),
+                (Tool::DnsMonitor, DnsFail, None, false),
+                (Tool::Dns, Text, None, false),
+                (Tool::TraceDiscovery, Text, None, false),
+            ]
+        );
+        assert!(store.events.windows(2).all(|w| w[0].at_ms <= w[1].at_ms));
+        let dns_text = store.events[9]
+            .text
+            .map(|id| store.name(id).to_string())
+            .unwrap();
+        assert!(dns_text.ends_with("1.2.3.4\nsecond line"), "{dns_text}");
+        assert_eq!(store.name(store.events[7].target), "8.8.8.8");
+    }
+
+    /// `cargo test --release -- --ignored real_local_logs --nocapture`
+    #[test]
+    #[ignore = "reads this PC's logs"]
+    fn real_local_logs() {
+        let cfg = crate::settings::AppConfig::load();
+        let started = std::time::Instant::now();
+        let store = Store::load_local(&cfg.log_dir, crate::logzip::StationInfo::this_pc(&cfg));
+        let took = started.elapsed();
+        let approx = store.events.iter().filter(|e| e.approx_time).count();
+        eprintln!(
+            "{} events ({approx} approximate) from {} in {took:?}, {:?} per 100k",
+            store.events.len(),
+            cfg.log_dir,
+            took * 100_000 / store.events.len().max(1) as u32
+        );
+    }
+
+    /// `cargo test --release -- --ignored parse_speed --nocapture`
+    #[test]
+    #[ignore = "timing"]
+    fn parse_speed() {
+        for (label, offset, local) in [
+            ("with offset", " +01:00", true),
+            ("old local", "", true),
+            ("old imported", "", false),
+        ] {
+            let mut csv = String::from(
+                "timestamp;target;ip;seq;status;rtt_ms;jitter_ms
+",
+            );
+            for i in 0..100_000 {
+                csv.push_str(&format!(
+                    "2026-12-06 {:02}:{:02}:{:02}.000{offset};8.8.8.8;8.8.8.8;{i};OK;12.000;0.100
+",
+                    i / 3600 % 24,
+                    i / 60 % 60,
+                    i % 60
+                ));
+            }
+            let started = std::time::Instant::now();
+            let mut store = Store::default();
+            store.add_files(
+                station("A", "+01:00", local),
+                [file("ping", "ping_a.csv", &csv)].into_iter(),
+            );
+            eprintln!(
+                "{label}: {} events in {:?}",
+                store.events.len(),
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_log_folder_is_an_empty_store() {
+        let store = Store::load_local("Z:/no/such/dir", station("A", "+01:00", true).info);
+        assert!(store.events.is_empty());
+        assert_eq!(store.stations.len(), 1);
+    }
+}
