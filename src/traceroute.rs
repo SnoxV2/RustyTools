@@ -256,7 +256,7 @@ fn target_worker(ctx: Arc<TargetCtx>, mut discovery_file: File, csv_file: File) 
                 let merged = merge_path(&path, &found);
                 let merged_infos = build_hop_infos(&merged, target_ip);
                 if !ctx.stopped() && merged_infos != infos {
-                    let _ = writeln!(discovery_file, "[{}] path changed", util::now_str());
+                    let _ = writeln!(discovery_file, "[{}] path changed", util::now_log_str());
                     path = merged;
                     infos = merged_infos;
                     probers.publish(&ctx, &infos);
@@ -384,7 +384,7 @@ fn hop_worker(
         backend,
         &retire,
         |seq, _at, result| {
-            let timestamp = util::now_str();
+            let timestamp = util::now_log_str();
             let status = match result {
                 Ok(rtt) => ProbeStatus::Ok { rtt },
                 // Hop probes use the default size without Don't Fragment.
@@ -463,7 +463,7 @@ fn discover(
     let _ = writeln!(
         discovery_file,
         "[{}] --- path discovery ---",
-        util::now_str()
+        util::now_log_str()
     );
     let mut child = spawn_traceroute(
         &target_ip.to_string(),
@@ -499,7 +499,7 @@ fn discover(
             let Ok(line) = line else { break };
             let line = util::decode_console(&line);
             let line = line.trim_end();
-            let _ = writeln!(discovery_file, "[{}] {line}", util::now_str());
+            let _ = writeln!(discovery_file, "[{}] {line}", util::now_log_str());
             if let Some((hop, ip)) = parse_hop_line(line) {
                 let entry = hops.entry(hop).or_insert(None);
                 if entry.is_none() {
@@ -516,7 +516,7 @@ fn discover(
                 let _ = writeln!(
                     discovery_file,
                     "[{}] [stderr] {}",
-                    util::now_str(),
+                    util::now_log_str(),
                     line.trim_end()
                 );
             }

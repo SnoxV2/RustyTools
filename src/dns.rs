@@ -146,7 +146,7 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
                     let _ = writeln!(
                         file,
                         "[{}] system DNS servers: {}",
-                        util::now_str(),
+                        util::now_log_str(),
                         list.join(", ")
                     );
                     let _ = tx.send(Event::Dns(DnsEvent::SystemServers(ips)));
@@ -322,7 +322,11 @@ fn log_answer(file: &mut File, a: &DnsAnswer) {
     let _ = writeln!(
         file,
         "[{}] server={} type={} query={} ({:.1} ms) -> {outcome}",
-        a.timestamp, a.server, a.rtype, a.query, a.duration_ms
+        util::now_log_str(),
+        a.server,
+        a.rtype,
+        a.query,
+        a.duration_ms
     );
     let _ = file.flush();
 }

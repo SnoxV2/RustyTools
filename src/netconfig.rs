@@ -25,7 +25,7 @@ pub struct RouteEntry {
 }
 
 pub struct NetReport {
-    pub generated_at: String,
+    pub generated_at: chrono::DateTime<chrono::Local>,
     pub hostname: String,
     pub domain: Option<String>,
     pub dns_servers: Vec<String>,
@@ -129,7 +129,7 @@ pub fn gather() -> NetReport {
     let (routes, routes_raw) = gather_routes();
     let raw_sections = raw_sections(&routes_raw);
     NetReport {
-        generated_at: util::now_str(),
+        generated_at: chrono::Local::now(),
         hostname,
         domain,
         dns_servers,
@@ -372,7 +372,7 @@ pub fn report_text(report: &NetReport) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "NETWORK CONFIGURATION REPORT — generated {}\n\n",
-        report.generated_at
+        util::log_time(&report.generated_at)
     ));
     s.push_str(&format!("Hostname : {}\n", report.hostname));
     s.push_str(&format!(

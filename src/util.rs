@@ -2,11 +2,23 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Human-readable timestamp for log lines: 2026-06-11 14:03:27.123
+/// Human-readable timestamp for the screen: 2026-06-11 14:03:27.123
 pub fn now_str() -> String {
-    chrono::Local::now()
-        .format("%Y-%m-%d %H:%M:%S%.3f")
-        .to_string()
+    display_time(&chrono::Local::now())
+}
+
+pub fn display_time(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+/// Timestamp for log files, with the UTC offset so that logs from PCs in
+/// other time zones (or across a DST change) line up: 2026-06-11 14:03:27.123 +02:00
+pub fn log_time(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+}
+
+pub fn now_log_str() -> String {
+    log_time(&chrono::Local::now())
 }
 
 /// Compact timestamp for file names: 20260611_140327123 (milliseconds, so
@@ -283,6 +295,24 @@ pub fn open_in_file_manager(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_time_carries_the_utc_offset() {
+        use chrono::TimeZone;
+        let t = chrono::FixedOffset::east_opt(3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 6, 15, 30, 4)
+            .unwrap()
+            + chrono::Duration::milliseconds(123);
+        let s = log_time(&t.with_timezone(&chrono::Local));
+        let back = chrono::DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.3f %:z").unwrap();
+        assert_eq!(back, t, "{s}");
+        let s = now_log_str();
+        assert!(
+            chrono::DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.3f %:z").is_ok(),
+            "{s}"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

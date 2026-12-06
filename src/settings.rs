@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Names this PC in log exports and in the Console; empty = hostname.
+    pub station_id: String,
     pub log_dir: String,
     pub ping_interval_s: f32,
     pub ping_timeout_s: f32,
@@ -42,6 +44,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            station_id: String::new(),
             log_dir: default_log_dir(),
             ping_interval_s: 1.0,
             ping_timeout_s: 2.0,
@@ -105,6 +108,13 @@ fn sibling(path: &Path, ext: &str) -> PathBuf {
 }
 
 impl AppConfig {
+    pub fn station_name(&self) -> String {
+        match self.station_id.trim() {
+            "" => gethostname::gethostname().to_string_lossy().into_owned(),
+            id => id.to_string(),
+        }
+    }
+
     pub fn load() -> Self {
         Self::load_from(&config_path())
     }
@@ -184,6 +194,17 @@ fn remove_empty_app_dirs(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_name_defaults_to_the_hostname() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.station_name(),
+            gethostname::gethostname().to_string_lossy()
+        );
+        cfg.station_id = "  Salon ".into();
+        assert_eq!(cfg.station_name(), "Salon");
+    }
 
     #[test]
     fn an_unreadable_config_is_kept_aside_not_overwritten() {

@@ -197,6 +197,22 @@ impl SettingsTab {
     }
 
     fn log_folder_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        ui.label("Station ID:");
+        // Only shown while the field is empty, when the name is the hostname.
+        let hostname = shared.config.station_name();
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut shared.config.station_id)
+                    .hint_text(hostname)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(240.0),
+            )
+            .changed()
+        {
+            shared.config_changed();
+        }
+        ui.weak("Names this PC in log exports and in the Console. Empty: the computer name.");
+        ui.add_space(10.0);
         ui.label("Log folder:");
         ui.horizontal(|ui| {
             if ui
