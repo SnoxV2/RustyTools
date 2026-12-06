@@ -302,7 +302,9 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<DnsS
                 if stopped.load(Ordering::SeqCst) {
                     break 'rounds;
                 }
-                std::thread::sleep(Duration::from_millis(100).min(every - round.elapsed()));
+                std::thread::sleep(
+                    Duration::from_millis(100).min(every.saturating_sub(round.elapsed())),
+                );
             }
         }
         let _ = tx.send(Event::Dns(DnsEvent::Done));

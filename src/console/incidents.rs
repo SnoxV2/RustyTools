@@ -62,16 +62,50 @@ pub struct Incident {
 const SPIKE_HISTORY_MS: i64 = 60_000;
 const SPIKE_MIN_SAMPLES: usize = 5;
 
-struct Hit {
-    at_ms: i64,
+/// Consecutive problem samples of one target, with no good sample between
+/// them: one outage, however far apart the probes are (a timed-out ping
+/// waits for its timeout before the next one).
+struct Episode {
+    start: i64,
+    end: i64,
     station: u16,
     target: u32,
+    dns: bool,
     problem: Problem,
 }
 
 /// A ping, or the traceroute probe of the target itself.
 pub fn is_target_sample(e: &LogEvent) -> bool {
     e.tool == Tool::Ping || (e.tool == Tool::Trace && e.is_destination)
+}
+
+/// The RTTs of the last minute, kept sorted for the median.
+#[derive(Default)]
+struct RttWindow {
+    samples: VecDeque<(i64, u32)>,
+    sorted: Vec<u32>,
+}
+
+impl RttWindow {
+    /// Median of the minute before `at`, if there are enough samples.
+    fn median_before(&mut self, at: i64) -> Option<u32> {
+        while let Some(&(t, rtt)) = self.samples.front() {
+            if at - t <= SPIKE_HISTORY_MS {
+                break;
+            }
+            self.samples.pop_front();
+            if let Ok(i) = self.sorted.binary_search(&rtt) {
+                self.sorted.remove(i);
+            }
+        }
+        (self.sorted.len() >= SPIKE_MIN_SAMPLES).then(|| self.sorted[self.sorted.len() / 2])
+    }
+
+    fn push(&mut self, at: i64, rtt: u32) {
+        self.samples.push_back((at, rtt));
+        let i = self.sorted.partition_point(|r| *r < rtt);
+        self.sorted.insert(i, rtt);
+    }
 }
 
 /// Incidents in `[from_ms, to_ms]` of the stations marked `visible`, most
@@ -83,38 +117,24 @@ pub fn incidents(
     to_ms: i64,
     t: &Thresholds,
 ) -> Vec<Incident> {
-    let shown = |e: &LogEvent| {
-        visible
-            .get(usize::from(e.station))
-            .copied()
-            .unwrap_or(false)
-    };
-    let hits = problem_events(store, &shown, from_ms, to_ms, t);
-    // When each station monitored each target and DNS server.
-    let mut ranges: HashMap<(u16, u32, bool), (i64, i64)> = HashMap::new();
-    for e in store.events.iter().filter(|e| shown(e)) {
-        let dns = e.tool == Tool::DnsMonitor;
-        if dns || is_target_sample(e) {
-            let r = ranges
-                .entry((e.station, e.target, dns))
-                .or_insert((e.at_ms, e.at_ms));
-            r.1 = e.at_ms;
-        }
-    }
+    let shown = |station: u16| visible.get(usize::from(station)).copied().unwrap_or(false);
+    let episodes = episodes(store, &shown, from_ms, to_ms, t);
+    // Episodes that start together are one incident: the window absorbs
+    // the clock difference between PCs and the spread of probe times.
     let mut out = Vec::new();
-    let mut group: Vec<&Hit> = Vec::new();
-    for hit in &hits {
+    let mut group: Vec<&Episode> = Vec::new();
+    for ep in &episodes {
         if group
             .last()
-            .is_some_and(|last| hit.at_ms - last.at_ms > t.window_ms)
+            .is_some_and(|last| ep.start - last.start > t.window_ms)
         {
-            out.push(classify(store, &group, &ranges, t));
+            out.push(classify(store, &group, &episodes, &shown, t));
             group.clear();
         }
-        group.push(hit);
+        group.push(ep);
     }
     if !group.is_empty() {
-        out.push(classify(store, &group, &ranges, t));
+        out.push(classify(store, &group, &episodes, &shown, t));
     }
     out.sort_by_key(|i| {
         (
@@ -127,103 +147,128 @@ pub fn incidents(
     out
 }
 
-/// Losses, DNS failures and latency spikes, in time order.
-fn problem_events(
+/// Loss, DNS failure and latency spike episodes, by start time.
+fn episodes(
     store: &Store,
-    shown: &dyn Fn(&LogEvent) -> bool,
+    shown: &dyn Fn(u16) -> bool,
     from_ms: i64,
     to_ms: i64,
     t: &Thresholds,
-) -> Vec<Hit> {
+) -> Vec<Episode> {
     // Spikes compare with the minute before: start reading a minute early.
     let first = store
         .events
         .partition_point(|e| e.at_ms < from_ms.saturating_sub(SPIKE_HISTORY_MS));
-    let mut history: HashMap<(u16, u32), VecDeque<(i64, u32)>> = HashMap::new();
-    let mut hits = Vec::new();
+    let mut windows: HashMap<(u16, u32), RttWindow> = HashMap::new();
+    let mut open: HashMap<(u16, u32, bool), Episode> = HashMap::new();
+    let mut out = Vec::new();
     for e in store.events[first..]
         .iter()
         .take_while(|e| e.at_ms <= to_ms)
     {
-        if !shown(e) {
+        let dns = e.tool == Tool::DnsMonitor;
+        if !shown(e.station) || !(dns || is_target_sample(e)) {
             continue;
         }
-        let problem = match (e.kind, e.tool) {
-            (Kind::Lost, _) if is_target_sample(e) => Some(Problem::Loss),
-            (Kind::DnsFail, _) => Some(Problem::Dns),
-            (Kind::Ok { rtt_us }, _) if is_target_sample(e) => {
-                let past = history.entry((e.station, e.target)).or_default();
-                while past
-                    .front()
-                    .is_some_and(|(at, _)| e.at_ms - at > SPIKE_HISTORY_MS)
-                {
-                    past.pop_front();
-                }
-                // shortcut: sorts a copy per sample, O(n·w log w), fine at 1 sample/s; use a two-heap median if loading gets slow.
-                let spike = past.len() >= SPIKE_MIN_SAMPLES && {
-                    let mut rtts: Vec<u32> = past.iter().map(|(_, r)| *r).collect();
-                    rtts.sort_unstable();
-                    let median = f64::from(rtts[rtts.len() / 2]) / 1000.0;
-                    let rtt = f64::from(rtt_us) / 1000.0;
+        let problem = match e.kind {
+            Kind::Lost => Some(Problem::Loss),
+            Kind::DnsFail => Some(Problem::Dns),
+            Kind::Ok { rtt_us } if !dns => {
+                let window = windows.entry((e.station, e.target)).or_default();
+                let spike = window.median_before(e.at_ms).is_some_and(|median| {
+                    let (median, rtt) = (f64::from(median) / 1000.0, f64::from(rtt_us) / 1000.0);
                     rtt > t.spike_factor * median && rtt - median >= t.spike_min_ms
-                };
-                past.push_back((e.at_ms, rtt_us));
+                });
+                window.push(e.at_ms, rtt_us);
                 spike.then_some(Problem::Latency)
             }
-            _ => None,
+            Kind::Ok { .. } => None,
+            // An answer about the path MTU, neither good nor bad.
+            Kind::TooBig | Kind::Text => continue,
         };
-        if let Some(problem) = problem.filter(|_| e.at_ms >= from_ms) {
-            hits.push(Hit {
-                at_ms: e.at_ms,
-                station: e.station,
-                target: e.target,
-                problem,
-            });
+        if e.at_ms < from_ms {
+            continue;
+        }
+        let key = (e.station, e.target, dns);
+        match problem {
+            Some(p) => {
+                let ep = open.entry(key).or_insert(Episode {
+                    start: e.at_ms,
+                    end: e.at_ms,
+                    station: e.station,
+                    target: e.target,
+                    dns,
+                    problem: p,
+                });
+                ep.end = e.at_ms;
+                ep.problem = ep.problem.min(p);
+            }
+            None => out.extend(open.remove(&key)),
         }
     }
-    hits
+    out.extend(open.into_values());
+    out.sort_by_key(|ep| (ep.start, ep.station, ep.target));
+    out
 }
 
 fn classify(
     store: &Store,
-    group: &[&Hit],
-    ranges: &HashMap<(u16, u32, bool), (i64, i64)>,
+    group: &[&Episode],
+    all: &[Episode],
+    shown: &dyn Fn(u16) -> bool,
     t: &Thresholds,
 ) -> Incident {
-    let start_ms = group[0].at_ms;
-    let end_ms = group[group.len() - 1].at_ms;
+    let start_ms = group[0].start;
+    let end_ms = group.iter().map(|ep| ep.end).max().unwrap_or(start_ms);
     let problem = group
         .iter()
-        .map(|h| h.problem)
+        .map(|ep| ep.problem)
         .min()
         .unwrap_or(Problem::Loss);
     // What each station lost: targets, and DNS servers apart.
     let mut targets: BTreeMap<u16, BTreeSet<u32>> = BTreeMap::new();
     let mut dns: BTreeMap<u16, BTreeSet<u32>> = BTreeMap::new();
-    for h in group {
-        let map = if h.problem == Problem::Dns {
-            &mut dns
-        } else {
-            &mut targets
-        };
-        map.entry(h.station).or_default().insert(h.target);
+    for ep in group {
+        let map = if ep.dns { &mut dns } else { &mut targets };
+        map.entry(ep.station).or_default().insert(ep.target);
     }
+    // What a station was watching then: sampled around that time, and not
+    // already down since before (a dead target says nothing new).
     let monitored = |station: u16, is_dns: bool| -> BTreeSet<u32> {
-        ranges
+        store
+            .coverage
             .iter()
-            .filter(|((s, _, d), (first, last))| {
-                *s == station && *d == is_dns && *first <= start_ms && *last >= start_ms
+            .filter(|((s, _, d), runs)| {
+                *s == station
+                    && *d == is_dns
+                    && runs.iter().any(|(a, b)| *a <= start_ms && *b >= start_ms)
             })
             .map(|((_, target, _), _)| *target)
+            .filter(|target| {
+                !all.iter().any(|ep| {
+                    ep.station == station
+                        && ep.target == *target
+                        && ep.dns == is_dns
+                        && ep.start < start_ms - t.window_ms
+                        && ep.end >= start_ms
+                })
+            })
             .collect()
     };
-    let all_targets: Vec<u16> = targets
+    // Stations that lost every target they watched, and among them those
+    // that watched at least two (one target alone proves nothing).
+    let lost_all: Vec<u16> = targets
         .iter()
         .filter(|(s, hit)| {
             let m = monitored(**s, false);
-            m.len() >= 2 && m.is_subset(hit)
+            !m.is_empty() && m.is_subset(hit)
         })
         .map(|(s, _)| *s)
+        .collect();
+    let strong: Vec<u16> = lost_all
+        .iter()
+        .copied()
+        .filter(|s| monitored(*s, false).len() >= 2)
         .collect();
     let hit_from_many = |map: &BTreeMap<u16, BTreeSet<u32>>| {
         let mut count: HashMap<u32, usize> = HashMap::new();
@@ -234,11 +279,14 @@ fn classify(
         }
         count.values().any(|n| *n >= 2)
     };
-    let scope = match all_targets.len() {
-        n if n >= 2 => Scope::AllTargetsManyStations,
-        1 => Scope::AllTargetsOneStation,
-        _ if hit_from_many(&targets) || hit_from_many(&dns) => Scope::SameTargetManyStations,
-        _ => Scope::SomeTargetsOneStation,
+    let scope = if lost_all.len() >= 2 && !strong.is_empty() {
+        Scope::AllTargetsManyStations
+    } else if !strong.is_empty() {
+        Scope::AllTargetsOneStation
+    } else if hit_from_many(&targets) || hit_from_many(&dns) {
+        Scope::SameTargetManyStations
+    } else {
+        Scope::SomeTargetsOneStation
     };
     let stations: Vec<u16> = targets
         .keys()
@@ -296,18 +344,37 @@ fn classify(
         match scope {
             Scope::AllTargetsManyStations => format!(
                 "Shared outage on {} stations: box or provider",
-                stations.len()
+                lost_all.len()
             ),
-            Scope::AllTargetsOneStation => format!(
-                "Problem on {}: Wi-Fi, cable or network card",
-                station_name(all_targets[0])
-            ),
+            Scope::AllTargetsOneStation => {
+                let only = strong[0];
+                // Blame the PC only when another one was watching and stayed up.
+                let others_fine = (0..store.stations.len() as u16).any(|s| {
+                    s != only
+                        && shown(s)
+                        && !lost_all.contains(&s)
+                        && !monitored(s, false).is_empty()
+                });
+                if others_fine {
+                    format!(
+                        "Problem on {}: Wi-Fi, cable or network card",
+                        station_name(only)
+                    )
+                } else {
+                    format!(
+                        "Every target lost on {}, no other station to compare: this PC, the box or the provider",
+                        station_name(only)
+                    )
+                }
+            }
             Scope::SameTargetManyStations => format!("Path to or server {}", names(&target_list)),
-            Scope::SomeTargetsOneStation => format!(
-                "Isolated: {} from {}",
-                names(&target_list),
-                station_name(stations[0])
-            ),
+            Scope::SomeTargetsOneStation => {
+                format!(
+                    "Isolated: {} from {}",
+                    names(&target_list),
+                    station_name(stations[0])
+                )
+            }
         }
     };
     if !target_list.is_empty() && !dns_list.is_empty() {
@@ -439,6 +506,118 @@ mod tests {
             ]
             .into_iter(),
         );
+    }
+
+    /// A ping file from explicit samples: (ms, rtt), None = lost.
+    fn ping_at(target: &str, samples: &[(i64, Option<f64>)]) -> (String, String, String) {
+        let mut csv = String::from(
+            "timestamp;target;ip;seq;status;rtt_ms;jitter_ms
+",
+        );
+        for (i, (ms, rtt)) in samples.iter().enumerate() {
+            let status = rtt.map_or("TIMEOUT;".to_string(), |r| format!("OK;{r:.3}"));
+            csv.push_str(&format!(
+                "{};{target};{target};{i};{status};
+",
+                ts(*ms)
+            ));
+        }
+        ("ping".into(), format!("ping_{target}.csv"), csv)
+    }
+
+    /// OK every second, except lost from `down.0` to `down.1` s, one probe
+    /// every 2.01 s (the default 2 s timeout plus overhead).
+    fn outage(down: (i64, i64), len_s: i64) -> Vec<(i64, Option<f64>)> {
+        let mut out: Vec<(i64, Option<f64>)> =
+            (0..down.0).map(|s| (s * 1000, Some(10.0))).collect();
+        let mut ms = down.0 * 1000;
+        while ms < down.1 * 1000 {
+            out.push((ms, None));
+            ms += 2010;
+        }
+        out.extend((down.1..len_s).map(|s| (s * 1000, Some(10.0))));
+        out
+    }
+
+    #[test]
+    fn losses_two_seconds_apart_are_one_incident() {
+        let mut store = Store::default();
+        store.add_files(
+            station("A"),
+            [ping_at("8.8.8.8", &outage((60, 120), 180))].into_iter(),
+        );
+        let found = run(&store);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].end_ms - found[0].start_ms > 55_000);
+    }
+
+    #[test]
+    fn an_always_dead_target_neither_links_nor_dilutes_incidents() {
+        let mut store = Store::default();
+        let dead: Vec<(i64, Option<f64>)> = (0..150).map(|i| (i * 2010, None)).collect();
+        store.add_files(
+            station("A"),
+            [
+                ping("1.1.1.1", 0, lost_at(&[60])),
+                ping("8.8.8.8", 0, lost_at(&[60, 100])),
+                ping_at("10.9.9.9", &dead),
+            ]
+            .into_iter(),
+        );
+        let found = run(&store);
+        // The dead target once, the outage at 60 s on every live target, 8.8.8.8 at 100 s.
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert!(found
+            .iter()
+            .any(|i| i.scope == Scope::AllTargetsOneStation && i.targets.len() == 2));
+    }
+
+    #[test]
+    fn every_target_lost_with_no_other_station_is_not_blamed_on_wifi() {
+        let mut store = Store::default();
+        two_targets(&mut store, "A", &[60], &[60]);
+        let found = run(&store);
+        assert_eq!(found[0].scope, Scope::AllTargetsOneStation);
+        assert!(
+            found[0].explanation.contains("no other station"),
+            "{}",
+            found[0].explanation
+        );
+        assert!(
+            !found[0].explanation.contains("Wi-Fi"),
+            "{}",
+            found[0].explanation
+        );
+    }
+
+    #[test]
+    fn a_one_target_station_losing_everything_too_makes_it_shared() {
+        let mut store = Store::default();
+        two_targets(&mut store, "A", &[60], &[60]);
+        store.add_files(
+            station("B"),
+            [ping("1.1.1.1", 0, lost_at(&[60]))].into_iter(),
+        );
+        assert_eq!(run(&store)[0].scope, Scope::AllTargetsManyStations);
+    }
+
+    #[test]
+    fn a_target_pinged_on_another_day_is_not_monitored() {
+        let mut store = Store::default();
+        let router: Vec<(i64, Option<f64>)> = (0..10)
+            .chain(10_000..10_010)
+            .map(|s| (s * 1000, Some(1.0)))
+            .collect();
+        store.add_files(
+            station("A"),
+            [
+                ping("1.1.1.1", 0, lost_at(&[60])),
+                ping("8.8.8.8", 0, lost_at(&[60])),
+                ping_at("192.168.1.254", &router),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(run(&store)[0].scope, Scope::AllTargetsOneStation);
     }
 
     #[test]

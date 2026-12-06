@@ -98,10 +98,15 @@ fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
             cap >> 20
         )
     };
-    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > cap {
+    // Checked before reading: a big backup zip picked by mistake must not
+    // be loaded into memory first.
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?
+        .len();
+    if size > cap {
         return Err(too_large());
     }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut digest = [0u8; 32];
     digest.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
@@ -138,7 +143,10 @@ fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
         match log {
             None => station = Some(content),
             Some((sub, file)) => {
-                files.push((sub, file, String::from_utf8_lossy(&content).into_owned()))
+                // Valid UTF-8 is kept as is, without a copy.
+                let text = String::from_utf8(content)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                files.push((sub, file, text))
             }
         }
     }

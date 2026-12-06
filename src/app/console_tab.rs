@@ -29,6 +29,8 @@ enum Choice {
     Preset(usize),
     Custom,
     Around,
+    /// The period around a clicked incident, exact to the millisecond.
+    Range(Period),
 }
 
 /// Points per graph line: more are bucketed, keeping each bucket's peak.
@@ -92,7 +94,7 @@ pub(super) struct ConsoleTab {
     graph: Graph,
     view_key: Option<ViewKey>,
     /// Scroll the timeline to this time on the next frame (incident clicked).
-    scroll_to_ms: Option<i64>,
+    scroll_to: Option<(Period, i64)>,
     message: Option<String>,
     error: Option<String>,
 }
@@ -122,7 +124,7 @@ impl Default for ConsoleTab {
                 losses: Vec::new(),
             },
             view_key: None,
-            scroll_to_ms: None,
+            scroll_to: None,
             message: None,
             error: None,
         }
@@ -132,6 +134,10 @@ impl Default for ConsoleTab {
 impl ConsoleTab {
     pub(super) fn is_busy(&self) -> bool {
         self.loading
+    }
+
+    pub(super) fn on_exported(&mut self, message: String) {
+        self.message = Some(message);
     }
 
     pub(super) fn on_event(&mut self, ev: LoadEvent, shared: &Shared) {
@@ -152,7 +158,13 @@ impl ConsoleTab {
                 self.generation += 1;
             }
             LoadEvent::Imported(Ok(zip)) => {
-                if self.imports.iter().any(|z| z.digest == zip.digest) {
+                let me = StationInfo::this_pc(&shared.config);
+                if zip.station.id == me.id && zip.station.hostname == me.hostname {
+                    self.error = Some(
+                        "This zip is this PC's own export: its logs are already here.".to_string(),
+                    );
+                    self.loading = false;
+                } else if self.imports.iter().any(|z| z.digest == zip.digest) {
                     self.error = Some("This zip is already loaded.".to_string());
                     self.loading = false;
                 } else {
@@ -225,7 +237,9 @@ impl ConsoleTab {
                     ui.colored_label(theme::DANGER, "Enter a valid period.");
                     return;
                 };
-                self.refresh_view(&store, period, shared);
+                if !ui.input(|i| i.pointer.any_down()) || self.view_key.is_none() {
+                    self.refresh_view(&store, period, shared);
+                }
                 self.incidents_ui(ui, &store, shared);
                 self.graph_ui(ui);
                 ui.separator();
@@ -259,10 +273,9 @@ impl ConsoleTab {
                 .button("📦 Export logs (zip)")
                 .on_hover_text("This PC's logs, to import on another PC")
                 .clicked()
+                && super::export_logs(shared)
             {
-                if let Some(m) = super::export_logs(&shared.config) {
-                    self.message = Some(m);
-                }
+                self.message = Some("Exporting logs…".to_string());
             }
             if self.loading {
                 ui.spinner();
@@ -312,7 +325,14 @@ impl ConsoleTab {
                 ui.selectable_value(&mut self.choice, Choice::Preset(i), *label);
             }
             ui.separator();
-            ui.selectable_value(&mut self.choice, Choice::Custom, "From");
+            let typed = (self.custom_from.clone(), self.custom_to.clone());
+            let range_selected = matches!(self.choice, Choice::Range(_));
+            if ui
+                .selectable_label(self.choice == Choice::Custom || range_selected, "From")
+                .clicked()
+            {
+                self.choice = Choice::Custom;
+            }
             let from = date_field(
                 ui,
                 &mut self.custom_from,
@@ -326,6 +346,9 @@ impl ConsoleTab {
                 self.choice == Choice::Custom,
                 "2026-12-06 18:40:00",
             );
+            if typed != (self.custom_from.clone(), self.custom_to.clone()) {
+                self.choice = Choice::Custom;
+            }
             ui.separator();
             ui.selectable_value(&mut self.choice, Choice::Around, "Around");
             let at = time_field(
@@ -352,6 +375,7 @@ impl ConsoleTab {
                     from_ms: from?,
                     to_ms: to?,
                 }),
+                Choice::Range(period) => Some(period),
                 Choice::Around => Some(console::around(
                     at?,
                     Duration::from_secs(u64::from(self.around_margin_min) * 60),
@@ -412,12 +436,19 @@ impl ConsoleTab {
             return;
         }
         let mut clicked = None;
+        let row_height = ui.spacing().interact_size.y;
         egui::ScrollArea::vertical()
             .id_salt("console_incidents")
             .max_height(140.0)
             .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (i, inc) in self.incidents.iter().enumerate() {
+            .show_rows(ui, row_height, self.incidents.len(), |ui, range| {
+                for (i, inc) in self
+                    .incidents
+                    .iter()
+                    .enumerate()
+                    .skip(range.start)
+                    .take(range.len())
+                {
                     let (mark, color) = match inc.scope {
                         Scope::AllTargetsManyStations | Scope::AllTargetsOneStation => {
                             ("⚠", theme::DANGER)
@@ -475,10 +506,14 @@ Traceroute toward {}: loss starts at hop {hop}",
                     .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_default()
             };
-            self.custom_from = fmt(inc.start_ms - margin);
-            self.custom_to = fmt(inc.end_ms + margin + 1000);
-            self.choice = Choice::Custom;
-            self.scroll_to_ms = Some(inc.start_ms);
+            let period = Period {
+                from_ms: inc.start_ms - margin,
+                to_ms: inc.end_ms + margin,
+            };
+            self.custom_from = fmt(period.from_ms);
+            self.custom_to = fmt(period.to_ms);
+            self.choice = Choice::Range(period);
+            self.scroll_to = Some((period, inc.start_ms));
         }
     }
 
@@ -559,7 +594,8 @@ Traceroute toward {}: loss starts at hop {hop}",
         ui.weak(format!("{} lines", self.rows.len()));
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
         let mut area = egui::ScrollArea::both().id_salt("console_timeline");
-        if let Some(at) = self.scroll_to_ms.take() {
+        // Only once the rows are those of the clicked incident's period.
+        if let Some((_, at)) = self.scroll_to.take_if(|(p, _)| *p == period) {
             let row = self
                 .rows
                 .partition_point(|&i| store.events[i as usize].at_ms < at);
@@ -724,6 +760,8 @@ fn is_problem(e: &LogEvent) -> bool {
 }
 
 fn filter_rows(store: &Store, key: &FilterKey) -> Vec<u32> {
+    // Few target names: test each once.
+    let mut matches: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
     let first = store
         .events
         .partition_point(|e| e.at_ms < key.period.from_ms);
@@ -740,7 +778,10 @@ fn filter_rows(store: &Store, key: &FilterKey) -> Vec<u32> {
         .filter(|(_, e)| key.tool.is_none_or(|t| t == e.tool))
         .filter(|(_, e)| !key.problems_only || is_problem(e))
         .filter(|(_, e)| {
-            key.target.is_empty() || store.name(e.target).to_lowercase().contains(&key.target)
+            key.target.is_empty()
+                || *matches
+                    .entry(e.target)
+                    .or_insert_with(|| store.name(e.target).to_lowercase().contains(&key.target))
         })
         .map(|(i, _)| (first + i) as u32)
         .collect()

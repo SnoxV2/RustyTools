@@ -75,6 +75,9 @@ pub struct Store {
     pub events: Vec<LogEvent>,
     names: Vec<String>,
     ids: HashMap<String, u32>,
+    /// When each station watched each target (`false`) or DNS server
+    /// (`true`): runs of samples, split where they stop for long.
+    pub(crate) coverage: HashMap<(u16, u32, bool), Vec<(i64, i64)>>,
 }
 
 impl Store {
@@ -118,11 +121,49 @@ impl Store {
         };
         let index = self.stations.len() as u16;
         self.stations.push(station);
+        self.add_files_to(index, &fallback, files);
+    }
+
+    fn add_files_to(
+        &mut self,
+        index: u16,
+        fallback: &Fallback,
+        files: impl Iterator<Item = (String, String, String)>,
+    ) {
         for (_sub, name, content) in files {
-            parse::parse_file(self, index, &name, &content, &fallback);
+            parse::parse_file(self, index, &name, &content, fallback);
         }
         // Stable: lines of one file at the same millisecond keep their order.
         self.events.sort_by_key(|e| e.at_ms);
+        self.coverage = self.compute_coverage();
+    }
+
+    /// A target stops being watched when its samples stop for more than a
+    /// minute, or 10 times their usual spacing (a session on another day).
+    fn compute_coverage(&self) -> HashMap<(u16, u32, bool), Vec<(i64, i64)>> {
+        let mut runs: HashMap<(u16, u32, bool), Vec<(i64, i64)>> = HashMap::new();
+        let mut last: HashMap<(u16, u32, bool), (i64, i64)> = HashMap::new();
+        for e in &self.events {
+            let dns = e.tool == Tool::DnsMonitor;
+            if !dns && !incidents::is_target_sample(e) {
+                continue;
+            }
+            let key = (e.station, e.target, dns);
+            let list = runs.entry(key).or_default();
+            match last.get(&key) {
+                Some(&(at, gap)) if e.at_ms - at <= (10 * gap).max(60_000) => {
+                    if let Some(run) = list.last_mut() {
+                        run.1 = e.at_ms;
+                    }
+                    last.insert(key, (e.at_ms, e.at_ms - at));
+                }
+                _ => {
+                    list.push((e.at_ms, e.at_ms));
+                    last.insert(key, (e.at_ms, 0));
+                }
+            }
+        }
+        runs
     }
 
     /// This PC's logs. A missing folder is an empty store, not an error.
@@ -180,6 +221,8 @@ pub fn around(at_ms: i64, margin: Duration) -> Period {
     }
 }
 
+type FileNames = std::collections::HashSet<(String, String)>;
+
 /// This PC's logs plus every imported zip, in one store. An imported
 /// station whose name is taken gets " (2)", " (3)"...
 pub fn build(
@@ -187,8 +230,34 @@ pub fn build(
     local: StationInfo,
     imports: &[Arc<crate::logzip::ImportedZip>],
 ) -> Store {
-    let mut store = Store::load_local(log_dir, local);
+    // The same station ID and hostname is the same PC: a later export of it
+    // adds only its new files, and this PC's own export adds nothing.
+    let same_pc = |a: &StationInfo, b: &StationInfo| a.id == b.id && a.hostname == b.hostname;
+    let mut store = Store::load_local(log_dir, local.clone());
+    // Each imported PC: its station, its index, the files already added.
+    let mut seen: Vec<(StationInfo, u16, FileNames)> = Vec::new();
     for zip in imports {
+        if same_pc(&zip.station, &local) {
+            continue;
+        }
+        if let Some((info, index, files)) = seen
+            .iter_mut()
+            .find(|(info, ..)| same_pc(info, &zip.station))
+        {
+            let fallback = Fallback::Offset(
+                info.utc_offset
+                    .parse()
+                    .unwrap_or(chrono::FixedOffset::east_opt(0).unwrap()),
+            );
+            let new: Vec<_> = zip
+                .files
+                .iter()
+                .filter(|(s, n, _)| files.insert((s.clone(), n.clone())))
+                .cloned()
+                .collect();
+            store.add_files_to(*index, &fallback, new.into_iter());
+            continue;
+        }
         let mut info = zip.station.clone();
         let taken = |id: &str| store.stations.iter().any(|s| s.info.id == id);
         if taken(&info.id) {
@@ -198,8 +267,13 @@ pub fn build(
                 .find(|id| !taken(id))
                 .unwrap_or(base);
         }
-        let files = zip.files.iter().cloned();
-        store.add_files(Station { info, local: false }, files);
+        let names = zip
+            .files
+            .iter()
+            .map(|(s, n, _)| (s.clone(), n.clone()))
+            .collect();
+        seen.push((zip.station.clone(), store.stations.len() as u16, names));
+        store.add_files(Station { info, local: false }, zip.files.iter().cloned());
     }
     store
 }
@@ -419,9 +493,12 @@ mod tests {
 
     #[test]
     fn imported_stations_with_a_taken_name_get_a_number() {
-        let zip = |id: &str| {
+        // Same station ID, other computers.
+        let zip = |id: &str, hostname: &str| {
+            let mut info = station(id, "+01:00", false).info;
+            info.hostname = hostname.into();
             std::sync::Arc::new(crate::logzip::ImportedZip {
-                station: station(id, "+01:00", false).info,
+                station: info,
                 files: vec![],
                 digest: [0; 32],
             })
@@ -429,11 +506,55 @@ mod tests {
         let store = build(
             "Z:/no/such/dir",
             station("Salon", "+01:00", true).info,
-            &[zip("Salon"), zip("Bureau"), zip("Salon")],
+            &[
+                zip("Salon", "PC-2"),
+                zip("Bureau", "PC-3"),
+                zip("Salon", "PC-4"),
+            ],
         );
         let ids: Vec<&str> = store.stations.iter().map(|s| s.info.id.as_str()).collect();
         assert_eq!(ids, ["Salon", "Salon (2)", "Bureau", "Salon (3)"]);
         assert!(store.stations[0].local && !store.stations[1].local);
+    }
+
+    #[test]
+    fn the_same_pc_imported_twice_is_one_station() {
+        let ping = "timestamp;target;ip;seq;status;rtt_ms;jitter_ms
+2026-12-06 15:30:04.000 +01:00;8.8.8.8;8.8.8.8;1;OK;1.000;
+";
+        let zip = |files: Vec<(String, String, String)>| {
+            std::sync::Arc::new(crate::logzip::ImportedZip {
+                station: station("Bureau", "+01:00", false).info,
+                files,
+                digest: [0; 32],
+            })
+        };
+        let monday = zip(vec![file("ping", "ping_a.csv", ping)]);
+        let friday = zip(vec![
+            file("ping", "ping_a.csv", ping),
+            file("ping", "ping_b.csv", ping),
+        ]);
+        let store = build(
+            "Z:/no/such/dir",
+            station("Salon", "+01:00", true).info,
+            &[monday, friday],
+        );
+        let ids: Vec<&str> = store.stations.iter().map(|s| s.info.id.as_str()).collect();
+        assert_eq!(ids, ["Salon", "Bureau"]);
+        assert_eq!(store.events.len(), 2, "ping_a.csv once, ping_b.csv once");
+
+        // This PC's own export adds nothing.
+        let own = std::sync::Arc::new(crate::logzip::ImportedZip {
+            station: station("Salon", "+01:00", false).info,
+            files: vec![file("ping", "ping_a.csv", ping)],
+            digest: [1; 32],
+        });
+        let store = build(
+            "Z:/no/such/dir",
+            station("Salon", "+01:00", true).info,
+            &[own],
+        );
+        assert_eq!((store.stations.len(), store.events.len()), (1, 0));
     }
 
     #[test]

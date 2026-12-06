@@ -128,17 +128,19 @@ fn parse_ping(store: &mut Store, station: u16, content: &str, fb: &Fallback) {
 /// `timestamp;target;hop;ip;seq;status;rtt_ms`. The destination is the
 /// target when it is an IP, else the address of the highest hop.
 fn parse_mtr(store: &mut Store, station: u16, content: &str, fb: &Fallback) {
-    let rows: Vec<Vec<&str>> = content
-        .lines()
-        .map(|l| l.split(';').collect::<Vec<_>>())
-        .filter(|f| f.len() == 7)
-        .collect();
-    let highest = rows
-        .iter()
+    // Two passes over the text, not a copy of every row: a week-long
+    // traceroute file holds millions of them.
+    let rows = || {
+        content
+            .lines()
+            .map(|l| l.split(';').collect::<Vec<_>>())
+            .filter(|f| f.len() == 7)
+    };
+    let highest = rows()
         .filter_map(|f| Some((f[2].parse::<u8>().ok()?, f[3])))
         .max_by_key(|(hop, _)| *hop)
         .map(|(_, ip)| ip);
-    for f in &rows {
+    for f in rows() {
         let [ts, target, hop, ip, _seq, status, rtt] = f[..] else {
             continue;
         };

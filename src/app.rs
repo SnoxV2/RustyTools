@@ -56,6 +56,8 @@ pub enum Event {
     Home(crate::home::HomeReport),
     Update(crate::update::UpdateEvent),
     Console(crate::console::LoadEvent),
+    /// Result of a log export.
+    Exported(String),
 }
 
 /// How long the settings must stay unchanged before they are written.
@@ -99,6 +101,8 @@ struct Shared {
     /// Log subfolder whose deletion awaits confirmation (one at a time).
     delete_confirm: Option<&'static str>,
     logs_message: Option<String>,
+    /// A log export is being written.
+    exporting: bool,
 }
 
 impl Shared {
@@ -455,6 +459,7 @@ impl RustyToolsApp {
                 ifaces: gather_ifaces(),
                 delete_confirm: None,
                 logs_message: None,
+                exporting: false,
             },
             home: HomeTab::default(),
             ping: PingTab::default(),
@@ -487,6 +492,11 @@ impl RustyToolsApp {
                 Event::Home(report) => self.home.on_report(report),
                 Event::Update(ev) => self.settings.on_update(ev),
                 Event::Console(ev) => self.console.on_event(ev, &self.shared),
+                Event::Exported(message) => {
+                    self.shared.exporting = false;
+                    self.settings.on_exported(message.clone());
+                    self.console.on_exported(message);
+                }
             }
         }
     }
@@ -504,6 +514,7 @@ impl RustyToolsApp {
             || self.public_ip.is_busy()
             || self.home.is_busy()
             || self.console.is_busy()
+            || self.shared.exporting
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -732,24 +743,32 @@ fn run_button(ui: &mut egui::Ui, running: bool, start_label: &str) -> bool {
     ui.add_sized([ui.available_width(), 34.0], button).clicked()
 }
 
-/// Asks where to save, then zips every log (Settings and Console). Returns
-/// the message to show, None when the dialog was cancelled.
-fn export_logs(config: &AppConfig) -> Option<String> {
-    let station = crate::logzip::StationInfo::this_pc(config);
-    let dest = rfd::FileDialog::new()
+/// Asks where to save, then zips every log in the background (Settings and
+/// Console); `Event::Exported` brings the result. False when cancelled.
+fn export_logs(shared: &mut Shared) -> bool {
+    let station = crate::logzip::StationInfo::this_pc(&shared.config);
+    let Some(dest) = rfd::FileDialog::new()
         .set_title("Export logs")
         .set_file_name(crate::logzip::default_file_name(
             &station,
             chrono::Utc::now(),
         ))
         .add_filter("Zip", &["zip"])
-        .save_file()?;
-    Some(
-        match crate::logzip::export_zip(&config.log_dir, &dest, &station) {
+        .save_file()
+    else {
+        return false;
+    };
+    shared.exporting = true;
+    let log_dir = shared.config.log_dir.clone();
+    let tx = shared.tx.clone();
+    std::thread::spawn(move || {
+        let message = match crate::logzip::export_zip(&log_dir, &dest, &station) {
             Ok(n) => format!("{n} log files exported to {}", dest.display()),
             Err(e) => e,
-        },
-    )
+        };
+        let _ = tx.send(Event::Exported(message));
+    });
+    true
 }
 
 /// Small caps title of a group of navigation entries.

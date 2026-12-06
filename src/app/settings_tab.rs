@@ -156,6 +156,10 @@ impl SettingsTab {
 
     /// `busy`: a session is running and keeps its log files open, so
     /// deleting logs must wait for it to end.
+    pub(super) fn on_exported(&mut self, message: String) {
+        self.message = Some(message);
+    }
+
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared, busy: bool) {
         egui::CentralPanel::default()
             .frame(crate::theme::central_frame())
@@ -241,10 +245,8 @@ impl SettingsTab {
                 let _ = std::fs::create_dir_all(path);
                 util::open_in_file_manager(path);
             }
-            if ui.button("📦 Export logs (zip)").clicked() {
-                if let Some(message) = super::export_logs(&shared.config) {
-                    self.message = Some(message);
-                }
+            if ui.button("📦 Export logs (zip)").clicked() && super::export_logs(shared) {
+                self.message = Some("Exporting logs…".to_string());
             }
         });
         ui.weak(
