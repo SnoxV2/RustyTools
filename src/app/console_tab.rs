@@ -79,6 +79,8 @@ pub(super) struct ConsoleTab {
     loading: bool,
     /// Imported station whose removal awaits confirmation.
     remove_confirm: Option<usize>,
+    /// Log folder, "include this PC" and station ID of the last load.
+    loaded_with: Option<(String, bool, String)>,
     /// Per station: shown everywhere, and whether some of its times are approximate.
     visible: Vec<bool>,
     approx: Vec<bool>,
@@ -109,6 +111,7 @@ impl Default for ConsoleTab {
             generation: 0,
             loading: false,
             remove_confirm: None,
+            loaded_with: None,
             visible: Vec::new(),
             approx: Vec::new(),
             choice: Choice::Preset(1),
@@ -176,6 +179,7 @@ impl ConsoleTab {
     /// Reads this PC's logs again, plus every import, in the background.
     fn reload(&mut self, shared: &Shared) {
         self.loading = true;
+        self.loaded_with = Some(load_key(shared));
         let log_dir = shared.config.log_dir.clone();
         let local = StationInfo::this_pc(&shared.config);
         let include_local = shared.config.console_include_local;
@@ -208,7 +212,8 @@ impl ConsoleTab {
     }
 
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
-        if self.store.is_none() && !self.loading {
+        // Also after the settings changed (log folder, reset to defaults...).
+        if !self.loading && self.loaded_with != Some(load_key(shared)) {
             self.reload(shared);
         }
         egui::CentralPanel::default()
@@ -753,6 +758,16 @@ fn tool_label(tool: Tool) -> &'static str {
         Tool::NetConfig => "Network config",
         Tool::Speedtest => "Speedtest",
     }
+}
+
+/// What a load of the Console depends on in the settings.
+fn load_key(shared: &Shared) -> (String, bool, String) {
+    let cfg = &shared.config;
+    (
+        cfg.log_dir.clone(),
+        cfg.console_include_local,
+        cfg.station_name(),
+    )
 }
 
 fn thresholds(cfg: &crate::settings::AppConfig) -> Thresholds {
