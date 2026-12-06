@@ -14,9 +14,10 @@ egui) for **Windows, macOS and Linux**.
 | 🗺 **Traceroute** | MTR-style: every hop probed live (loss, latency, jitter), path re-checked every 60 s, ICMP rate-limiting flagged. |
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
 | 🚀 **Speedtest** | Download, upload and latency with iperf3: public French servers or your own. Latency under load (bufferbloat), UDP at a set rate (loss, jitter), both directions at once. Server mode tests between two PCs running RustyTools, nothing else to install. |
-| 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. |
+| 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. Monitoring mode repeats the queries and logs every answer. |
 | 🌍 **Public IP** | The IPv4 and IPv6 the Internet sees (ipify), or any address: reverse DNS, operator and prefix (RIPEstat), network, registration country and abuse contact (RDAP), NAT or not. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
+| 📋 **Console** | Every log on one timeline, with the logs of other PCs imported from their export zip. Incidents ranked by what they hit (every target on several PCs, one PC, one target…) with the likely source, latency graphs, and the raw lines of any period ("around 18:31 ± 5 min"). |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
 | 🖧 **Network config** | Interfaces, DNS, gateways and routing table, exportable as a report. |
 
@@ -67,7 +68,10 @@ and `cargo test` on all three systems.
   sends and reads the replies.
 - **Logs**: every tool writes timestamped files to `%LOCALAPPDATA%\RustyTools\logs`
   on Windows, `~/Library/Logs/RustyTools` on macOS and `~/.local/state/rustytools`
-  on Linux (changeable in Settings, which also opens the folder). Settings can
+  on Linux (changeable in Settings, which also opens the folder). Each line
+  carries its UTC offset, so logs from PCs in other time zones line up.
+  **Export logs (zip)** in Settings or the Console packs them with the
+  **Station ID** of the PC, to import in another PC's Console. Settings can
   also delete them, or remove every file RustyTools wrote and quit.
 - **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server

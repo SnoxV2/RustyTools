@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use crate::logzip::StationInfo;
 
-#[allow(dead_code)] // shown by the Console tab (next commit)
 mod incidents;
 mod parse;
 
+pub use incidents::{incidents, is_target_sample, Incident, Problem, Scope, Thresholds};
 pub use parse::Fallback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

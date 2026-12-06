@@ -70,7 +70,7 @@ struct Hit {
 }
 
 /// A ping, or the traceroute probe of the target itself.
-fn is_target_sample(e: &LogEvent) -> bool {
+pub fn is_target_sample(e: &LogEvent) -> bool {
     e.tool == Tool::Ping || (e.tool == Tool::Trace && e.is_destination)
 }
 
