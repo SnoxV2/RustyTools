@@ -71,6 +71,8 @@ struct Episode {
     station: u16,
     target: u32,
     dns: bool,
+    /// The log file: an episode never runs on into the next session.
+    session: u32,
     problem: Problem,
 }
 
@@ -160,7 +162,7 @@ fn episodes(
         .events
         .partition_point(|e| e.at_ms < from_ms.saturating_sub(SPIKE_HISTORY_MS));
     let mut windows: HashMap<(u16, u32), RttWindow> = HashMap::new();
-    let mut open: HashMap<(u16, u32, bool), Episode> = HashMap::new();
+    let mut open: HashMap<(u16, u32, bool, u32), Episode> = HashMap::new();
     let mut out = Vec::new();
     for e in store.events[first..]
         .iter()
@@ -189,7 +191,7 @@ fn episodes(
         if e.at_ms < from_ms {
             continue;
         }
-        let key = (e.station, e.target, dns);
+        let key = (e.station, e.target, dns, e.session);
         match problem {
             Some(p) => {
                 let ep = open.entry(key).or_insert(Episode {
@@ -198,6 +200,7 @@ fn episodes(
                     station: e.station,
                     target: e.target,
                     dns,
+                    session: e.session,
                     problem: p,
                 });
                 ep.end = e.at_ms;
@@ -232,18 +235,26 @@ fn classify(
         let map = if ep.dns { &mut dns } else { &mut targets };
         map.entry(ep.station).or_default().insert(ep.target);
     }
-    // What a station was watching then: sampled around that time, and not
-    // already down since before (a dead target says nothing new).
+    let answered = |ep: &Episode| {
+        store
+            .coverage
+            .get(&(ep.station, ep.target, ep.dns, ep.session))
+            .is_some_and(|c| c.answered)
+    };
+    // What a station was watching then: sampled around that time, answering
+    // in that session, and not already down since before (a dead target
+    // says nothing new).
     let monitored = |station: u16, is_dns: bool| -> BTreeSet<u32> {
         store
             .coverage
             .iter()
-            .filter(|((s, _, d), runs)| {
+            .filter(|((s, _, d, _), c)| {
                 *s == station
                     && *d == is_dns
-                    && runs.iter().any(|(a, b)| *a <= start_ms && *b >= start_ms)
+                    && c.answered
+                    && c.runs.iter().any(|(a, b)| *a <= start_ms && *b >= start_ms)
             })
-            .map(|((_, target, _), _)| *target)
+            .map(|((_, target, _, _), _)| *target)
             .filter(|target| {
                 !all.iter().any(|ep| {
                     ep.station == station
@@ -279,7 +290,11 @@ fn classify(
         }
         count.values().any(|n| *n >= 2)
     };
-    let scope = if lost_all.len() >= 2 && !strong.is_empty() {
+    // Hosts that never answered in their session are not an outage.
+    let never_answered = group.iter().all(|ep| !answered(ep));
+    let scope = if never_answered {
+        Scope::SomeTargetsOneStation
+    } else if lost_all.len() >= 2 && !strong.is_empty() {
         Scope::AllTargetsManyStations
     } else if !strong.is_empty() {
         Scope::AllTargetsOneStation
@@ -309,7 +324,7 @@ fn classify(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let origin_hop = target_list.iter().find_map(|target| {
+    let origin = target_list.iter().find_map(|target| {
         origin_hop(
             store,
             &stations,
@@ -320,68 +335,118 @@ fn classify(
     });
 
     let station_name = |s: u16| store.stations[usize::from(s)].info.id.as_str();
+    let station_list = |ss: &[u16]| {
+        ss.iter()
+            .map(|s| station_name(*s))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let names = |ids: &[u32]| {
         ids.iter()
             .map(|id| store.name(*id))
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let mut explanation = if target_list.is_empty() {
-        // DNS only: every server of the station failed, or just some.
-        let all_failed = dns
+    let verb = if problem == Problem::Latency {
+        "slow (latency spike)"
+    } else {
+        "lost"
+    };
+    let mut explanation = if never_answered {
+        let hosts: Vec<u32> = target_list.iter().chain(&dns_list).copied().collect();
+        format!(
+            "{} never answered from {} in this session: host down, wrong address, no route, or ICMP filtered",
+            names(&hosts),
+            station_list(&stations)
+        )
+    } else if target_list.is_empty() {
+        // DNS only.
+        let who: Vec<u16> = dns.keys().copied().collect();
+        let failing: BTreeSet<u32> = dns.values().flatten().copied().collect();
+        let others: Vec<u32> = who
             .iter()
-            .all(|(s, hit)| monitored(*s, true).is_subset(hit));
-        if all_failed {
-            let who: Vec<&str> = dns.keys().map(|s| station_name(*s)).collect();
-            format!(
-                "DNS fails while pings pass, on {}: name resolution problem",
-                who.join(", ")
-            )
-        } else {
-            format!("DNS server {} fails, others answer", names(&dns_list))
+            .flat_map(|s| monitored(*s, true))
+            .filter(|server| !failing.contains(server))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let pings_pass = who.iter().all(|s| !monitored(*s, false).is_empty());
+        match (others.is_empty(), pings_pass) {
+            (true, true) => format!(
+                "Every DNS server fails from {} while pings pass: name resolution — DNS service, forwarder, or port 53 filtered",
+                station_list(&who)
+            ),
+            (true, false) => format!(
+                "Every DNS server fails from {}, no ping to compare: DNS service, port 53 filtering, or the network",
+                station_list(&who)
+            ),
+            (false, _) => format!(
+                "DNS server {} fails from {} while {} {}: that server, or port 53 filtered on its path",
+                names(&dns_list),
+                station_list(&who),
+                names(&others),
+                if others.len() == 1 { "answers" } else { "answer" }
+            ),
         }
     } else {
         match scope {
             Scope::AllTargetsManyStations => format!(
-                "Shared outage on {} stations: box or provider",
-                lost_all.len()
+                "Every target {verb} from {} stations ({}) at once: fault on a segment they share — common uplink or core switch, firewall, WAN or provider link",
+                lost_all.len(),
+                station_list(&lost_all)
             ),
             Scope::AllTargetsOneStation => {
                 let only = strong[0];
-                // Blame the PC only when another one was watching and stayed up.
-                let others_fine = (0..store.stations.len() as u16).any(|s| {
-                    s != only
-                        && shown(s)
-                        && !lost_all.contains(&s)
-                        && !monitored(s, false).is_empty()
-                });
+                let name = station_name(only);
+                // Blame the station's access only when another one was
+                // watching and stayed up.
+                let others_fine = (0..store.stations.len() as u16)
+                    .any(|s| s != only && shown(s) && !lost_all.contains(&s) && !monitored(s, false).is_empty());
                 if others_fine {
                     format!(
-                        "Problem on {}: Wi-Fi, cable or network card",
-                        station_name(only)
+                        "Every target {verb} from {name} only, other stations fine: fault on {name}'s access — NIC, cable, switch port, VLAN or Wi-Fi"
                     )
                 } else {
                     format!(
-                        "Every target lost on {}, no other station to compare: this PC, the box or the provider",
-                        station_name(only)
+                        "Every target {verb} from {name}, no other station to compare: fault on {name}'s access (NIC, cable, switch port, VLAN) or any segment upstream (switch, firewall, WAN). Import another station's logs to narrow it down"
                     )
                 }
             }
-            Scope::SameTargetManyStations => format!("Path to or server {}", names(&target_list)),
+            Scope::SameTargetManyStations => format!(
+                "{} {verb} from {} stations ({}) while their other targets answer: fault on the target or its path — host, its switch, a firewall rule, the remote site link",
+                names(&target_list),
+                stations.len(),
+                station_list(&stations)
+            ),
             Scope::SomeTargetsOneStation => {
-                format!(
-                    "Isolated: {} from {}",
-                    names(&target_list),
-                    station_name(stations[0])
-                )
+                let s = stations[0];
+                let hit = targets.get(&s).cloned().unwrap_or_default();
+                if monitored(s, false).iter().any(|t| !hit.contains(t)) {
+                    format!(
+                        "{} {verb} from {} only, its other targets answer: fault on the path from {} to it — route, firewall rule or ACL, remote host",
+                        names(&target_list),
+                        station_name(s),
+                        station_name(s)
+                    )
+                } else {
+                    format!(
+                        "{} {verb} from {}, no other target to compare: the target, its path, or {}'s access",
+                        names(&target_list),
+                        station_name(s),
+                        station_name(s)
+                    )
+                }
             }
         }
     };
-    if !target_list.is_empty() && !dns_list.is_empty() {
-        explanation.push_str(" — DNS failed too");
+    if !never_answered && !target_list.is_empty() && !dns_list.is_empty() {
+        explanation.push_str("; DNS failed too");
     }
-    if let Some((_, hop)) = origin_hop {
-        explanation.push_str(&format!(" — loss starts at hop {hop}"));
+    if let Some((_, hop, ip)) = origin {
+        let ip = ip
+            .map(|id| format!(" ({})", store.name(id)))
+            .unwrap_or_default();
+        explanation.push_str(&format!("; traceroute: loss starts at hop {hop}{ip}"));
     }
     Incident {
         start_ms,
@@ -391,7 +456,7 @@ fn classify(
         stations,
         targets: target_list,
         dns_servers: dns_list,
-        origin_hop,
+        origin_hop: origin.map(|(target, hop, _)| (target, hop)),
         explanation,
     }
 }
@@ -404,9 +469,10 @@ fn origin_hop(
     target: u32,
     from_ms: i64,
     to_ms: i64,
-) -> Option<(u32, u8)> {
+) -> Option<(u32, u8, Option<u32>)> {
     let first = store.events.partition_point(|e| e.at_ms < from_ms);
     let mut per_hop: BTreeMap<u8, (u32, u32)> = BTreeMap::new(); // hop -> (sent, lost)
+    let mut hop_ip: BTreeMap<u8, u32> = BTreeMap::new();
     let mut destination = None;
     for e in store.events[first..]
         .iter()
@@ -416,6 +482,9 @@ fn origin_hop(
             continue;
         }
         let Some(hop) = e.hop else { continue };
+        if let Some(ip) = e.text {
+            hop_ip.insert(hop, ip);
+        }
         let entry = per_hop.entry(hop).or_default();
         entry.0 += 1;
         if e.kind == Kind::Lost {
@@ -435,7 +504,7 @@ fn origin_hop(
         .collect();
     let carried = crate::traceroute::carried_loss(&losses);
     let origin = carried.iter().position(|c| c.is_some_and(|c| c > 0.0))? as u8 + 1;
-    (Some(origin) < destination).then_some((target, origin))
+    (Some(origin) < destination).then(|| (target, origin, hop_ip.get(&origin).copied()))
 }
 
 #[cfg(test)]
@@ -540,6 +609,78 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_outage_names_the_shared_segment() {
+        let mut store = Store::default();
+        two_targets(&mut store, "A", &[60], &[60]);
+        two_targets(&mut store, "B", &[60], &[60]);
+        let e = &run(&store)[0].explanation;
+        assert!(
+            e.contains("A, B") && e.contains("segment they share"),
+            "{e}"
+        );
+    }
+
+    /// Ping files of one session (one file each), all probes lost, every
+    /// 2.01 s from `from_s` to `to_s`.
+    fn dead_session(
+        target: &str,
+        session: &str,
+        from_s: i64,
+        to_s: i64,
+    ) -> (String, String, String) {
+        let mut csv = String::from("timestamp;target;ip;seq;status;rtt_ms;jitter_ms\n");
+        let mut ms = from_s * 1000;
+        while ms < to_s * 1000 {
+            csv.push_str(&format!("{};{target};{target};0;TIMEOUT;;\n", ts(ms)));
+            ms += 2010;
+        }
+        ("ping".into(), format!("ping_{session}_{target}.csv"), csv)
+    }
+
+    #[test]
+    fn a_new_ping_session_is_a_new_incident() {
+        // Two hosts that never answer, pinged, stopped, pinged again later.
+        for gap_s in [300, 20] {
+            let mut store = Store::default();
+            let second = 60 + gap_s;
+            store.add_files(
+                station("A"),
+                [
+                    dead_session("192.168.10.10", "1", 0, 60),
+                    dead_session("192.168.10.11", "1", 0, 60),
+                    dead_session("192.168.10.10", "2", second, second + 60),
+                    dead_session("192.168.10.11", "2", second, second + 60),
+                ]
+                .into_iter(),
+            );
+            let found = run(&store);
+            assert_eq!(found.len(), 2, "gap {gap_s} s: {found:#?}");
+            assert!(found.iter().all(|i| i.end_ms - i.start_ms < 61_000));
+        }
+    }
+
+    #[test]
+    fn a_host_that_never_answered_is_not_an_outage() {
+        let mut store = Store::default();
+        store.add_files(
+            station("A"),
+            [
+                dead_session("192.168.10.10", "1", 0, 60),
+                dead_session("192.168.10.11", "1", 0, 60),
+            ]
+            .into_iter(),
+        );
+        let found = run(&store);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].scope, Scope::SomeTargetsOneStation);
+        let e = &found[0].explanation;
+        assert!(
+            e.contains("never answered") && e.contains("ICMP filtered"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn losses_two_seconds_apart_are_one_incident() {
         let mut store = Store::default();
         store.add_files(
@@ -578,16 +719,12 @@ mod tests {
         two_targets(&mut store, "A", &[60], &[60]);
         let found = run(&store);
         assert_eq!(found[0].scope, Scope::AllTargetsOneStation);
+        let e = &found[0].explanation;
         assert!(
-            found[0].explanation.contains("no other station"),
-            "{}",
-            found[0].explanation
+            e.contains("no other station to compare") && e.contains("access"),
+            "{e}"
         );
-        assert!(
-            !found[0].explanation.contains("Wi-Fi"),
-            "{}",
-            found[0].explanation
-        );
+        assert!(!e.contains("Wi-Fi") || e.contains("switch"), "{e}");
     }
 
     #[test]
@@ -642,10 +779,10 @@ mod tests {
         let found = run(&store);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope, Scope::AllTargetsOneStation);
+        let e = &found[0].explanation;
         assert!(
-            found[0].explanation.contains('A'),
-            "{}",
-            found[0].explanation
+            e.contains("from A only") && e.contains("switch port"),
+            "{e}"
         );
     }
 
@@ -657,11 +794,8 @@ mod tests {
         let found = run(&store);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].scope, Scope::SameTargetManyStations);
-        assert!(
-            found[0].explanation.contains("8.8.8.8"),
-            "{}",
-            found[0].explanation
-        );
+        let e = &found[0].explanation;
+        assert!(e.contains("8.8.8.8") && e.contains("firewall rule"), "{e}");
     }
 
     #[test]
@@ -763,10 +897,10 @@ mod tests {
         let found = run(&store);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].problem, Problem::Dns);
+        let e = &found[0].explanation;
         assert!(
-            found[0].explanation.contains("DNS fails while pings pass"),
-            "{}",
-            found[0].explanation
+            e.contains("Every DNS server fails from A while pings pass"),
+            "{e}"
         );
 
         let mut store = Store::default();
@@ -775,12 +909,22 @@ mod tests {
             [ping("8.8.8.8", 0, lost_at(&[])), dnsmon(&["192.168.1.254"])].into_iter(),
         );
         let found = run(&store);
+        let e = &found[0].explanation;
         assert!(
-            found[0]
-                .explanation
-                .contains("DNS server 192.168.1.254 fails"),
-            "{}",
-            found[0].explanation
+            e.contains("DNS server 192.168.1.254 fails from A while 8.8.8.8 answers"),
+            "{e}"
+        );
+
+        // No ping running: nothing says the network is fine.
+        let mut store = Store::default();
+        store.add_files(
+            station("A"),
+            [dnsmon(&["8.8.8.8", "192.168.1.254"])].into_iter(),
+        );
+        let e = &run(&store)[0].explanation;
+        assert!(
+            e.contains("no ping to compare") && !e.contains("pings pass"),
+            "{e}"
         );
     }
 
@@ -832,11 +976,8 @@ mod tests {
             .unwrap()
             .target;
         assert_eq!(found[0].origin_hop, Some((target, 3)));
-        assert!(
-            found[0].explanation.contains("hop 3"),
-            "{}",
-            found[0].explanation
-        );
+        let e = &found[0].explanation;
+        assert!(e.contains("loss starts at hop 3 (10.0.0.3)"), "{e}");
 
         // Hop 2 alone (rate limit), destination fine: no incident.
         let mut store = Store::default();

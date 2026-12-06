@@ -150,7 +150,7 @@ fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
             }
         }
     }
-    let station = station
+    let station: StationInfo = station
         .and_then(|json| serde_json::from_slice(&json).ok())
         .ok_or_else(|| {
             format!(
@@ -158,6 +158,14 @@ fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
                 path.display()
             )
         })?;
+    // Old logs without offset are read with it: a wrong one would shift them silently.
+    if station.utc_offset.parse::<chrono::FixedOffset>().is_err() {
+        return Err(format!(
+            "{} has no valid UTC offset in station.json ({:?})",
+            path.display(),
+            station.utc_offset
+        ));
+    }
     Ok(ImportedZip {
         station,
         files,
@@ -252,6 +260,15 @@ mod tests {
             .unwrap_err()
             .contains("too large"));
         assert!(read_zip_capped(&big, 4 << 20).is_ok());
+
+        let odd = dir.join("e.zip");
+        let mut bad = station();
+        bad.utc_offset = "Paris".into();
+        zip_of(
+            &odd,
+            &[("station.json", &serde_json::to_vec(&bad).unwrap())],
+        );
+        assert!(read_zip(&odd).unwrap_err().contains("UTC offset"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

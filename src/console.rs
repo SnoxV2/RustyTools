@@ -60,6 +60,22 @@ pub struct LogEvent {
     pub approx_time: bool,
     /// Interned message: text log line, error, DNS answer, hop address.
     pub text: Option<u32>,
+    /// The UTC offset the line was written with, in minutes (the station's
+    /// for an old line without one).
+    pub offset_min: i16,
+    /// The log file it comes from: one measuring session.
+    pub session: u32,
+}
+
+/// (station, target or DNS server, is DNS, session)
+pub(crate) type CoverageKey = (u16, u32, bool, u32);
+
+#[derive(Default)]
+pub(crate) struct Coverage {
+    /// Runs of samples, split where they stop for long.
+    pub runs: Vec<(i64, i64)>,
+    /// The target answered at least once in this session.
+    pub answered: bool,
 }
 
 pub struct Station {
@@ -76,8 +92,12 @@ pub struct Store {
     names: Vec<String>,
     ids: HashMap<String, u32>,
     /// When each station watched each target (`false`) or DNS server
-    /// (`true`): runs of samples, split where they stop for long.
-    pub(crate) coverage: HashMap<(u16, u32, bool), Vec<(i64, i64)>>,
+    /// (`true`), per session (log file).
+    pub(crate) coverage: HashMap<CoverageKey, Coverage>,
+    /// Per station: some of its times are approximate (no UTC offset).
+    pub approx: Vec<bool>,
+    /// Files read so far: the next file's session number.
+    sessions: u32,
 }
 
 impl Store {
@@ -136,34 +156,39 @@ impl Store {
         // Stable: lines of one file at the same millisecond keep their order.
         self.events.sort_by_key(|e| e.at_ms);
         self.coverage = self.compute_coverage();
+        self.approx = vec![false; self.stations.len()];
+        for e in self.events.iter().filter(|e| e.approx_time) {
+            self.approx[usize::from(e.station)] = true;
+        }
     }
 
     /// A target stops being watched when its samples stop for more than a
-    /// minute, or 10 times their usual spacing (a session on another day).
-    fn compute_coverage(&self) -> HashMap<(u16, u32, bool), Vec<(i64, i64)>> {
-        let mut runs: HashMap<(u16, u32, bool), Vec<(i64, i64)>> = HashMap::new();
-        let mut last: HashMap<(u16, u32, bool), (i64, i64)> = HashMap::new();
+    /// minute, or 10 times their usual spacing.
+    fn compute_coverage(&self) -> HashMap<CoverageKey, Coverage> {
+        let mut out: HashMap<CoverageKey, Coverage> = HashMap::new();
+        let mut last: HashMap<CoverageKey, (i64, i64)> = HashMap::new();
         for e in &self.events {
             let dns = e.tool == Tool::DnsMonitor;
             if !dns && !incidents::is_target_sample(e) {
                 continue;
             }
-            let key = (e.station, e.target, dns);
-            let list = runs.entry(key).or_default();
+            let key = (e.station, e.target, dns, e.session);
+            let cov = out.entry(key).or_default();
+            cov.answered |= matches!(e.kind, Kind::Ok { .. });
             match last.get(&key) {
                 Some(&(at, gap)) if e.at_ms - at <= (10 * gap).max(60_000) => {
-                    if let Some(run) = list.last_mut() {
+                    if let Some(run) = cov.runs.last_mut() {
                         run.1 = e.at_ms;
                     }
                     last.insert(key, (e.at_ms, e.at_ms - at));
                 }
                 _ => {
-                    list.push((e.at_ms, e.at_ms));
+                    cov.runs.push((e.at_ms, e.at_ms));
                     last.insert(key, (e.at_ms, 0));
                 }
             }
         }
-        runs
+        out
     }
 
     /// This PC's logs. A missing folder is an empty store, not an error.
@@ -555,6 +580,36 @@ mod tests {
             &[own],
         );
         assert_eq!((store.stations.len(), store.events.len()), (1, 0));
+    }
+
+    #[test]
+    fn each_line_keeps_its_own_utc_offset() {
+        let mut store = Store::default();
+        let csv = "timestamp;target;ip;seq;status;rtt_ms;jitter_ms\n\
+            2026-07-06 09:30:04.000 -04:00;8.8.8.8;8.8.8.8;1;OK;1.000;\n\
+            2026-12-06 09:30:04.000 -05:00;8.8.8.8;8.8.8.8;2;OK;1.000;\n\
+            2026-12-06 09:30:05.000;8.8.8.8;8.8.8.8;3;OK;1.000;\n";
+        store.add_files(
+            station("B", "-05:00", false),
+            [file("ping", "ping_b.csv", csv)].into_iter(),
+        );
+        let offsets: Vec<i16> = store.events.iter().map(|e| e.offset_min).collect();
+        assert_eq!(offsets, [-240, -300, -300]);
+        assert_eq!(store.approx, [true]);
+    }
+
+    #[test]
+    fn an_ipv6_target_is_matched_whatever_its_spelling() {
+        let mut store = Store::default();
+        let csv = "timestamp;target;hop;ip;seq;status;rtt_ms\n\
+            2026-12-06 15:30:01.000 +01:00;2001:DB8::0001;1;fe80::1;1;OK;1.000\n\
+            2026-12-06 15:30:01.000 +01:00;2001:DB8::0001;2;2001:db8::1;1;TIMEOUT;\n";
+        store.add_files(
+            station("A", "+01:00", true),
+            [file("traceroute", "mtr_a.csv", csv)].into_iter(),
+        );
+        let dest: Vec<bool> = store.events.iter().map(|e| e.is_destination).collect();
+        assert_eq!(dest, [false, true]);
     }
 
     #[test]

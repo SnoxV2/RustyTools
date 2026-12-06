@@ -33,6 +33,8 @@ enum Choice {
     Range(Period),
 }
 
+/// Incidents listed; the rest (least severe) are counted.
+const MAX_INCIDENT_ROWS: usize = 200;
 /// Points per graph line: more are bucketed, keeping each bucket's peak.
 const MAX_LINE_POINTS: usize = 2000;
 const GRAPH_COLORS: [egui::Color32; 6] = [
@@ -144,14 +146,7 @@ impl ConsoleTab {
         match ev {
             LoadEvent::Loaded(store) => {
                 self.loading = false;
-                self.approx = (0..store.stations.len())
-                    .map(|s| {
-                        store
-                            .events
-                            .iter()
-                            .any(|e| usize::from(e.station) == s && e.approx_time)
-                    })
-                    .collect();
+                self.approx = store.approx.clone();
                 // Keep the choices made for stations still there.
                 self.visible.resize(store.stations.len(), true);
                 self.store = Some(Arc::from(store));
@@ -436,19 +431,14 @@ impl ConsoleTab {
             return;
         }
         let mut clicked = None;
-        let row_height = ui.spacing().interact_size.y;
+        // Rows wrap (long explanations), so no fixed-height rows: the list
+        // is capped instead, most severe first.
         egui::ScrollArea::vertical()
             .id_salt("console_incidents")
             .max_height(140.0)
             .auto_shrink([false, true])
-            .show_rows(ui, row_height, self.incidents.len(), |ui, range| {
-                for (i, inc) in self
-                    .incidents
-                    .iter()
-                    .enumerate()
-                    .skip(range.start)
-                    .take(range.len())
-                {
+            .show(ui, |ui| {
+                for (i, inc) in self.incidents.iter().enumerate().take(MAX_INCIDENT_ROWS) {
                     let (mark, color) = match inc.scope {
                         Scope::AllTargetsManyStations | Scope::AllTargetsOneStation => {
                             ("⚠", theme::DANGER)
@@ -496,6 +486,12 @@ Traceroute toward {}: loss starts at hop {hop}",
                     {
                         clicked = Some(i);
                     }
+                }
+                if self.incidents.len() > MAX_INCIDENT_ROWS {
+                    ui.weak(format!(
+                        "{} more, less severe: narrow the period to see them.",
+                        self.incidents.len() - MAX_INCIDENT_ROWS
+                    ));
                 }
             });
         if let Some(i) = clicked {
@@ -818,11 +814,8 @@ fn row_ui(ui: &mut egui::Ui, store: &Store, e: &LogEvent) {
     let utc = chrono::DateTime::from_timestamp_millis(e.at_ms)
         .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string())
         .unwrap_or_default();
-    let origin = station
-        .info
-        .utc_offset
-        .parse::<chrono::FixedOffset>()
-        .ok()
+    // With the offset the line was written with (DST season included).
+    let origin = chrono::FixedOffset::east_opt(i32::from(e.offset_min) * 60)
         .and_then(|o| chrono::DateTime::from_timestamp_millis(e.at_ms).map(|t| t.with_timezone(&o)))
         .map(|t| {
             format!(
@@ -893,9 +886,15 @@ fn time_field(ui: &mut egui::Ui, text: &mut String, active: bool, last_ms: i64) 
 
 fn local_ms(naive: chrono::NaiveDateTime) -> Option<i64> {
     use chrono::TimeZone;
+    // The hour skipped by the spring DST change does not exist: an hour later.
     chrono::Local
         .from_local_datetime(&naive)
         .earliest()
+        .or_else(|| {
+            chrono::Local
+                .from_local_datetime(&(naive + chrono::Duration::hours(1)))
+                .earliest()
+        })
         .map(|t| t.timestamp_millis())
 }
 
@@ -946,5 +945,7 @@ mod tests {
         );
         assert_eq!(parse_around("25:00", last), None);
         assert_eq!(parse_local_datetime("2026-12-06"), None);
+        // The hour skipped by the spring DST change still gives a time.
+        assert!(parse_local_datetime("2026-03-29 02:30:00").is_some());
     }
 }

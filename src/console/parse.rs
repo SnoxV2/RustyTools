@@ -12,24 +12,33 @@ pub enum Fallback {
     Offset(chrono::FixedOffset),
 }
 
-/// Milliseconds since the epoch (UTC), and whether the time is approximate
-/// (an old timestamp without offset).
-pub fn parse_time(s: &str, fallback: &Fallback) -> Option<(i64, bool)> {
+/// Milliseconds since the epoch (UTC), whether the time is approximate (an
+/// old timestamp without offset), and the UTC offset in minutes.
+pub fn parse_time(s: &str, fallback: &Fallback) -> Option<(i64, bool, i16)> {
+    let minutes = |seconds: i32| (seconds / 60) as i16;
     let s = s.trim();
     if let Ok(t) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f %:z") {
-        return Some((t.timestamp_millis(), false));
+        return Some((
+            t.timestamp_millis(),
+            false,
+            minutes(t.offset().local_minus_utc()),
+        ));
     }
     let naive = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.3f").ok()?;
-    let ms = match fallback {
-        Fallback::Offset(o) => pick(o.from_local_datetime(&naive))?.timestamp_millis(),
+    let (ms, offset) = match fallback {
+        Fallback::Offset(o) => (
+            pick(o.from_local_datetime(&naive))?.timestamp_millis(),
+            o.local_minus_utc(),
+        ),
         // The hour skipped by a DST change does not exist: read it an hour later.
-        Fallback::Local => pick(chrono::Local.from_local_datetime(&naive))
-            .or_else(|| {
+        Fallback::Local => {
+            let t = pick(chrono::Local.from_local_datetime(&naive)).or_else(|| {
                 pick(chrono::Local.from_local_datetime(&(naive + chrono::Duration::hours(1))))
-            })?
-            .timestamp_millis(),
+            })?;
+            (t.timestamp_millis(), t.offset().local_minus_utc())
+        }
     };
-    Some((ms, true))
+    Some((ms, true, minutes(offset)))
 }
 
 /// The repeated hour of a DST change is ambiguous: take the earlier one.
@@ -71,6 +80,7 @@ pub(super) fn parse_file(
     content: &str,
     fb: &Fallback,
 ) {
+    let first = store.events.len();
     let tool = tool_of(name);
     match tool {
         Tool::Ping => parse_ping(store, station, content, fb),
@@ -78,9 +88,14 @@ pub(super) fn parse_file(
         Tool::DnsMonitor => parse_dnsmon(store, station, content, fb),
         _ => parse_text(store, station, tool, content, fb),
     }
+    let session = store.sessions;
+    store.sessions += 1;
+    for e in &mut store.events[first..] {
+        e.session = session;
+    }
 }
 
-fn event(station: u16, tool: Tool, at: (i64, bool), target: u32, kind: Kind) -> LogEvent {
+fn event(station: u16, tool: Tool, at: (i64, bool, i16), target: u32, kind: Kind) -> LogEvent {
     LogEvent {
         at_ms: at.0,
         station,
@@ -91,6 +106,9 @@ fn event(station: u16, tool: Tool, at: (i64, bool), target: u32, kind: Kind) -> 
         kind,
         approx_time: at.1,
         text: None,
+        offset_min: at.2,
+        // Set by parse_file.
+        session: 0,
     }
 }
 
@@ -147,8 +165,9 @@ fn parse_mtr(store: &mut Store, station: u16, content: &str, fb: &Fallback) {
         let (Some(at), Some(kind)) = (parse_time(ts, fb), probe_kind(status, rtt)) else {
             continue;
         };
-        let destination = if target.parse::<std::net::IpAddr>().is_ok() {
-            ip == target
+        let destination = if let Ok(target_ip) = target.parse::<std::net::IpAddr>() {
+            // Compared as addresses: "2001:DB8::0001" is "2001:db8::1".
+            ip.parse::<std::net::IpAddr>() == Ok(target_ip)
         } else {
             Some(ip) == highest
         };
@@ -241,12 +260,12 @@ pub(super) mod tests {
     fn new_and_old_timestamps() {
         assert_eq!(
             parse_time("2026-12-06 15:30:04.123 +01:00", &Fallback::Local),
-            Some((utc_ms(2026, 12, 6, 14, 30, 4, 123), false))
+            Some((utc_ms(2026, 12, 6, 14, 30, 4, 123), false, 60))
         );
         let paris_winter = Fallback::Offset(FixedOffset::east_opt(3600).unwrap());
         assert_eq!(
             parse_time("2026-12-06 15:30:04.123", &paris_winter),
-            Some((utc_ms(2026, 12, 6, 14, 30, 4, 123), true))
+            Some((utc_ms(2026, 12, 6, 14, 30, 4, 123), true, 60))
         );
         assert_eq!(parse_time("garbage", &Fallback::Local), None);
         assert_eq!(parse_time("2026-12-06 15:3", &Fallback::Local), None);
