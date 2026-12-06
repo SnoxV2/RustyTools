@@ -10,7 +10,7 @@ use crate::logzip::StationInfo;
 mod incidents;
 mod parse;
 
-pub use incidents::{incidents, is_target_sample, Incident, Problem, Scope, Thresholds};
+pub use incidents::{incidents, Incident, Problem, Scope, Thresholds};
 pub use parse::Fallback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

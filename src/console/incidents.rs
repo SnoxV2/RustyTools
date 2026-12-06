@@ -53,8 +53,8 @@ pub struct Incident {
     /// Ping and traceroute targets that lost or spiked.
     pub targets: Vec<u32>,
     pub dns_servers: Vec<u32>,
-    /// (target, hop) where traceroute loss starts and carries on.
-    pub origin_hop: Option<(u32, u8)>,
+    /// The likely place in a few words ("Shared segment", "A's access").
+    pub headline: String,
     pub explanation: String,
 }
 
@@ -359,13 +359,13 @@ fn classify(
     } else {
         "lost"
     };
-    let mut explanation = if never_answered {
+    let (mut headline, mut explanation) = if never_answered {
         let hosts: Vec<u32> = target_list.iter().chain(&dns_list).copied().collect();
-        format!(
+        ("Never answered".to_string(), format!(
             "{} never answered from {} in this session: host down, wrong address, no route, or ICMP filtered",
             names(&hosts),
             station_list(&stations)
-        )
+        ))
     } else if target_list.is_empty() {
         // DNS only.
         let who: Vec<u16> = dns.keys().copied().collect();
@@ -379,29 +379,29 @@ fn classify(
             .collect();
         let pings_pass = who.iter().all(|s| !monitored(*s, false).is_empty());
         match (others.is_empty(), pings_pass) {
-            (true, true) => format!(
+            (true, true) => ("DNS service".to_string(), format!(
                 "Every DNS server fails from {} while pings pass: name resolution — DNS service, forwarder, or port 53 filtered",
                 station_list(&who)
-            ),
-            (true, false) => format!(
+            )),
+            (true, false) => ("DNS service or network".to_string(), format!(
                 "Every DNS server fails from {}, no ping to compare: DNS service, port 53 filtering, or the network",
                 station_list(&who)
-            ),
-            (false, _) => format!(
+            )),
+            (false, _) => ("DNS server".to_string(), format!(
                 "DNS server {} fails from {} while {} {}: that server, or port 53 filtered on its path",
                 names(&dns_list),
                 station_list(&who),
                 names(&others),
                 if others.len() == 1 { "answers" } else { "answer" }
-            ),
+            )),
         }
     } else {
         match scope {
-            Scope::AllTargetsManyStations => format!(
+            Scope::AllTargetsManyStations => ("Shared segment".to_string(), format!(
                 "Every target {verb} from {} stations ({}) at once: fault on a segment they share — common uplink or core switch, firewall, WAN or provider link",
                 lost_all.len(),
                 station_list(&lost_all)
-            ),
+            )),
             Scope::AllTargetsOneStation => {
                 let only = strong[0];
                 let name = station_name(only);
@@ -410,38 +410,38 @@ fn classify(
                 let others_fine = (0..store.stations.len() as u16)
                     .any(|s| s != only && shown(s) && !lost_all.contains(&s) && !monitored(s, false).is_empty());
                 if others_fine {
-                    format!(
+                    (format!("{name}'s access"), format!(
                         "Every target {verb} from {name} only, other stations fine: fault on {name}'s access — NIC, cable, switch port, VLAN or Wi-Fi"
-                    )
+                    ))
                 } else {
-                    format!(
+                    (format!("{name}'s access or upstream"), format!(
                         "Every target {verb} from {name}, no other station to compare: fault on {name}'s access (NIC, cable, switch port, VLAN) or any segment upstream (switch, firewall, WAN). Import another station's logs to narrow it down"
-                    )
+                    ))
                 }
             }
-            Scope::SameTargetManyStations => format!(
+            Scope::SameTargetManyStations => ("Target or its path".to_string(), format!(
                 "{} {verb} from {} stations ({}) while their other targets answer: fault on the target or its path — host, its switch, a firewall rule, the remote site link",
                 names(&target_list),
                 stations.len(),
                 station_list(&stations)
-            ),
+            )),
             Scope::SomeTargetsOneStation => {
                 let s = stations[0];
                 let hit = targets.get(&s).cloned().unwrap_or_default();
                 if monitored(s, false).iter().any(|t| !hit.contains(t)) {
-                    format!(
+                    (format!("Path from {}", station_name(s)), format!(
                         "{} {verb} from {} only, its other targets answer: fault on the path from {} to it — route, firewall rule or ACL, remote host",
                         names(&target_list),
                         station_name(s),
                         station_name(s)
-                    )
+                    ))
                 } else {
-                    format!(
+                    (format!("Target, path or {}'s access", station_name(s)), format!(
                         "{} {verb} from {}, no other target to compare: the target, its path, or {}'s access",
                         names(&target_list),
                         station_name(s),
                         station_name(s)
-                    )
+                    ))
                 }
             }
         }
@@ -454,6 +454,7 @@ fn classify(
             .map(|id| format!(" ({})", store.name(id)))
             .unwrap_or_default();
         explanation.push_str(&format!("; traceroute: loss starts at hop {hop}{ip}"));
+        headline.push_str(&format!(" · hop {hop}"));
     }
     Incident {
         start_ms,
@@ -463,7 +464,7 @@ fn classify(
         stations,
         targets: target_list,
         dns_servers: dns_list,
-        origin_hop: origin.map(|(target, hop, _)| (target, hop)),
+        headline,
         explanation,
     }
 }
@@ -918,6 +919,65 @@ mod tests {
         assert!(run(&store).is_empty());
     }
 
+    #[test]
+    fn headlines_name_the_likely_place_in_a_few_words() {
+        let headline = |build: &dyn Fn(&mut Store)| {
+            let mut store = Store::default();
+            build(&mut store);
+            run(&store)[0].headline.clone()
+        };
+        type Build<'a> = &'a dyn Fn(&mut Store);
+        let cases: [(Build, &str); 7] = [
+            (
+                &|s| {
+                    two_targets(s, "A", &[60], &[60]);
+                    two_targets(s, "B", &[60], &[60]);
+                },
+                "Shared segment",
+            ),
+            (
+                &|s| {
+                    two_targets(s, "A", &[60], &[60]);
+                    two_targets(s, "B", &[], &[]);
+                },
+                "A's access",
+            ),
+            (
+                &|s| two_targets(s, "A", &[60], &[60]),
+                "A's access or upstream",
+            ),
+            (
+                &|s| {
+                    two_targets(s, "A", &[], &[60]);
+                    two_targets(s, "B", &[], &[60]);
+                },
+                "Target or its path",
+            ),
+            (&|s| two_targets(s, "A", &[], &[60]), "Path from A"),
+            (
+                &|s| {
+                    s.add_files(
+                        station("A"),
+                        [dead_session("192.168.10.10", "1", 0, 60)].into_iter(),
+                    )
+                },
+                "Never answered",
+            ),
+            (
+                &|s| {
+                    s.add_files(
+                        station("A"),
+                        [ping("8.8.8.8", 0, lost_at(&[])), dnsmon(&["192.168.1.254"])].into_iter(),
+                    )
+                },
+                "DNS server",
+            ),
+        ];
+        for (build, expected) in cases {
+            assert_eq!(headline(build), expected);
+        }
+    }
+
     fn dnsmon(failing: &[&str]) -> (String, String, String) {
         let mut csv = String::from("timestamp;server;type;query;status;rtt_ms;answer\n");
         for s in 0..120 {
@@ -1022,15 +1082,13 @@ mod tests {
         );
         let found = run(&store);
         assert_eq!(found.len(), 1);
-        let target = store
-            .events
-            .iter()
-            .find(|e| e.is_destination)
-            .unwrap()
-            .target;
-        assert_eq!(found[0].origin_hop, Some((target, 3)));
         let e = &found[0].explanation;
         assert!(e.contains("loss starts at hop 3 (10.0.0.3)"), "{e}");
+        assert!(
+            found[0].headline.ends_with(" · hop 3"),
+            "{}",
+            found[0].headline
+        );
 
         // Hop 2 alone (rate limit), destination fine: no incident.
         let mut store = Store::default();

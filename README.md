@@ -17,7 +17,7 @@ egui) for **Windows, macOS and Linux**.
 | 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. Monitoring mode repeats the queries and logs every answer. |
 | 🌍 **Public IP** | The IPv4 and IPv6 the Internet sees (ipify), or any address: reverse DNS, operator and prefix (RIPEstat), network, registration country and abuse contact (RDAP), NAT or not. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
-| 📋 **Console** | Every log on one timeline, with the logs of other PCs imported from their export zip. Incidents ranked by what they hit (every target on several PCs, one PC, one target…) with the likely source, latency graphs, and the raw lines of any period ("around 18:31 ± 5 min"). |
+| 📋 **Console** | Every log on one timeline, with the logs of other PCs imported from their export zip. Incidents ranked by what they hit (every target on several PCs, one PC, one target…) with the likely source in a few words (click one for the full explanation), and the raw lines of any period ("around 18:31 ± 5 min"). |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
 | 🖧 **Network config** | Interfaces, DNS, gateways and routing table, exportable as a report. |
 
