@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Names this PC in log exports and in the Console; empty = hostname.
+    pub station_id: String,
     pub log_dir: String,
     pub ping_interval_s: f32,
     pub ping_timeout_s: f32,
@@ -19,6 +21,7 @@ pub struct AppConfig {
     pub dns_use_system: bool,
     pub dns_custom_servers: String,
     pub dns_record_type: String,
+    pub dns_monitor_interval_s: f32,
     pub mtu_target: String,
     pub mtu_max: u16,
     pub mtu_attempts: u8,
@@ -37,11 +40,14 @@ pub struct AppConfig {
     pub speed_bidir: bool,
     /// Server mode.
     pub speed_server_port: u16,
+    /// Console: load this PC's own logs too (off: only imported PCs).
+    pub console_include_local: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            station_id: String::new(),
             log_dir: default_log_dir(),
             ping_interval_s: 1.0,
             ping_timeout_s: 2.0,
@@ -56,6 +62,7 @@ impl Default for AppConfig {
             // often already is 1.1.1.1 or the router).
             dns_custom_servers: "8.8.8.8".to_string(),
             dns_record_type: "A".to_string(),
+            dns_monitor_interval_s: 5.0,
             mtu_target: "1.1.1.1".to_string(),
             mtu_max: 1500,
             mtu_attempts: 3,
@@ -68,14 +75,27 @@ impl Default for AppConfig {
             speed_udp_mbps: 100,
             speed_bidir: false,
             speed_server_port: crate::speedtest::IPERF_PORT,
+            console_include_local: false,
         }
     }
 }
 
+/// Where each system keeps application logs (#25). Configs saved before
+/// keep their Documents/RustyTools/logs until their config file is deleted.
 fn default_log_dir() -> String {
-    directories::UserDirs::new()
-        .and_then(|d| d.document_dir().map(|p| p.join("RustyTools").join("logs")))
-        .unwrap_or_else(|| PathBuf::from("logs"))
+    let dirs = directories::BaseDirs::new();
+    #[cfg(windows)]
+    let dir = dirs.map(|d| d.data_local_dir().join("RustyTools").join("logs"));
+    #[cfg(target_os = "macos")]
+    let dir = dirs.map(|d| d.home_dir().join("Library").join("Logs").join("RustyTools"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let dir = dirs.map(|d| {
+        let state = d.state_dir().map(Path::to_path_buf);
+        state
+            .unwrap_or_else(|| d.home_dir().join(".local").join("state"))
+            .join("rustytools")
+    });
+    dir.unwrap_or_else(|| PathBuf::from("logs"))
         .to_string_lossy()
         .into_owned()
 }
@@ -93,6 +113,13 @@ fn sibling(path: &Path, ext: &str) -> PathBuf {
 }
 
 impl AppConfig {
+    pub fn station_name(&self) -> String {
+        match self.station_id.trim() {
+            "" => gethostname::gethostname().to_string_lossy().into_owned(),
+            id => id.to_string(),
+        }
+    }
+
     pub fn load() -> Self {
         Self::load_from(&config_path())
     }
@@ -131,12 +158,10 @@ impl AppConfig {
 /// non-recursive `remove_dir`, so a file we did not create is never touched.
 pub fn remove_traces(log_dir: &str) -> Result<(), String> {
     crate::util::delete_log_dir(log_dir)?;
-    // The default log folder is Documents/RustyTools/logs: drop the now-empty
-    // RustyTools folder too. A custom log folder's parent is not ours.
-    if log_dir.trim() == default_log_dir() {
-        if let Some(parent) = Path::new(log_dir.trim()).parent() {
-            let _ = std::fs::remove_dir(parent);
-        }
+    // Default folders sit in a RustyTools folder (now AppData/Local, before
+    // Documents): drop it too once empty. A custom folder's parent is not ours.
+    if let Some(parent) = Path::new(log_dir.trim()).parent() {
+        remove_empty_app_dirs(parent);
     }
 
     let path = config_path();
@@ -174,6 +199,17 @@ fn remove_empty_app_dirs(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn station_name_defaults_to_the_hostname() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.station_name(),
+            gethostname::gethostname().to_string_lossy()
+        );
+        cfg.station_id = "  Salon ".into();
+        assert_eq!(cfg.station_name(), "Salon");
+    }
 
     #[test]
     fn an_unreadable_config_is_kept_aside_not_overwritten() {

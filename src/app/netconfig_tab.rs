@@ -154,7 +154,7 @@ fn report_ui(ui: &mut egui::Ui, report: &NetReport) {
                 ui.end_row();
             }
             key(ui, "Generated");
-            ui.weak(&report.generated_at);
+            ui.weak(crate::util::display_time(&report.generated_at));
             ui.end_row();
         });
     ui.add_space(12.0);

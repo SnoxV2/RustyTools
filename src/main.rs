@@ -4,11 +4,13 @@ use eframe::egui;
 
 mod app;
 mod arp;
+mod console;
 mod dns;
 mod home;
 #[cfg(unix)]
 mod icmp;
 mod logo;
+mod logzip;
 mod mtu;
 mod netconfig;
 mod packet;

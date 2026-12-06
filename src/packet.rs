@@ -87,8 +87,9 @@ pub fn start(
     let stop_flag = stop.clone();
     let handle = std::thread::spawn(move || {
         let mut emit = |line: String| {
-            let line = format!("[{}] {line}", util::now_str());
-            let _ = writeln!(file, "{line}");
+            let now = chrono::Local::now();
+            let _ = writeln!(file, "[{}] {line}", util::log_time(&now));
+            let line = format!("[{}] {line}", util::display_time(&now));
             let _ = file.flush();
             let _ = tx.send(Event::Packet(line));
         };
