@@ -79,9 +79,12 @@ pub(crate) struct Coverage {
 }
 
 pub struct Station {
+    /// As shown: `info.id` gets " (2)" when another PC has the same ID.
     pub info: StationInfo,
     /// This PC (its old logs are read in its own time zone).
     pub local: bool,
+    /// The station ID it was exported with (to remove its imported zips).
+    pub source_id: String,
 }
 
 #[derive(Default)]
@@ -207,6 +210,7 @@ impl Store {
         let mut store = Store::default();
         store.add_files(
             Station {
+                source_id: station.id.clone(),
                 info: station,
                 local: true,
             },
@@ -218,8 +222,10 @@ impl Store {
 
 /// What the loading thread sends back to the Console tab.
 pub enum LoadEvent {
-    Loaded(Box<Store>),
-    Imported(Result<Box<crate::logzip::ImportedZip>, String>),
+    /// The store, and the imported zips that could not be read.
+    Loaded(Box<Store>, Vec<String>),
+    /// The station of a zip just copied to the imports folder.
+    Imported(Result<String, String>),
 }
 
 /// A time range, in UTC milliseconds, both ends included.
@@ -298,7 +304,12 @@ pub fn build(
             .map(|(s, n, _)| (s.clone(), n.clone()))
             .collect();
         seen.push((zip.station.clone(), store.stations.len() as u16, names));
-        store.add_files(Station { info, local: false }, zip.files.iter().cloned());
+        let station = Station {
+            info,
+            local: false,
+            source_id: zip.station.id.clone(),
+        };
+        store.add_files(station, zip.files.iter().cloned());
     }
     store
 }
@@ -319,6 +330,7 @@ mod tests {
                 exported_utc: String::new(),
             },
             local,
+            source_id: id.into(),
         }
     }
 

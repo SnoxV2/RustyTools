@@ -1,7 +1,7 @@
 //! Log export to a zip, and reading such a zip back in the Console.
 
 use std::io::{Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -173,11 +173,102 @@ fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
     })
 }
 
+/// Where imported PCs' zips are kept: `<log folder>/imports`.
+pub fn imports_dir(log_dir: &str) -> PathBuf {
+    let base = if log_dir.trim().is_empty() {
+        "logs"
+    } else {
+        log_dir.trim()
+    };
+    Path::new(base).join(util::IMPORTS)
+}
+
+fn sha256_file(path: &Path) -> Option<[u8; 32]> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+    Some(digest)
+}
+
+/// The zips in the imports folder, by name.
+fn import_files(log_dir: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(imports_dir(log_dir)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Checks `src` and copies it to the imports folder, where it is loaded
+/// again at every start. Returns the station it holds.
+pub fn store_import(src: &Path, log_dir: &str, me: &StationInfo) -> Result<StationInfo, String> {
+    let zip = read_zip(src)?;
+    if zip.station.id == me.id && zip.station.hostname == me.hostname {
+        return Err("This zip is this PC's own export: its logs are already here.".to_string());
+    }
+    if import_files(log_dir)
+        .iter()
+        .any(|p| sha256_file(p) == Some(zip.digest))
+    {
+        return Err(format!("{} is already imported.", src.display()));
+    }
+    let dir = imports_dir(log_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let hex: String = zip.digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let dest = dir.join(format!(
+        "import_{}_{}_{hex}.zip",
+        util::sanitize_filename(&zip.station.id),
+        util::sanitize_filename(&zip.station.hostname)
+    ));
+    std::fs::copy(src, &dest).map_err(|e| format!("cannot copy to {}: {e}", dest.display()))?;
+    Ok(zip.station)
+}
+
+/// Every zip of the imports folder, and why the unreadable ones were skipped.
+pub fn load_imports(log_dir: &str) -> (Vec<ImportedZip>, Vec<String>) {
+    let mut zips = Vec::new();
+    let mut errors = Vec::new();
+    for path in import_files(log_dir) {
+        match read_zip(&path) {
+            Ok(zip) => zips.push(zip),
+            Err(e) => errors.push(e),
+        }
+    }
+    (zips, errors)
+}
+
+/// Only `station.json`, without inflating the logs.
+fn read_station(path: &Path) -> Option<StationInfo> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let entry = archive.by_name(STATION_FILE).ok()?;
+    let mut json = Vec::new();
+    entry.take(1 << 20).read_to_end(&mut json).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+/// Deletes the imported zips of one PC. Returns how many.
+pub fn remove_import(log_dir: &str, id: &str, hostname: &str) -> Result<usize, String> {
+    let mut removed = 0;
+    for path in import_files(log_dir) {
+        if read_station(&path).is_some_and(|s| s.id == id && s.hostname == hostname) {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use std::path::PathBuf;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rt_logzip_{name}_{}", std::process::id()));
@@ -292,6 +383,76 @@ mod tests {
             back.files,
             vec![("ping".into(), "ping_ok.csv".into(), "ok".into())]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_are_kept_in_the_log_folder() {
+        let dir = temp("imports");
+        let logs = dir.join("logs");
+        let logs = logs.to_str().unwrap();
+        let json = |id: &str, host: &str| {
+            let mut s = station();
+            s.id = id.into();
+            s.hostname = host.into();
+            serde_json::to_vec(&s).unwrap()
+        };
+        let bureau = dir.join("bureau.zip");
+        zip_of(
+            &bureau,
+            &[
+                ("station.json", &json("Bureau", "PC-B")),
+                ("ping/ping_a.csv", b"x"),
+            ],
+        );
+        let me = StationInfo {
+            id: "Salon".into(),
+            hostname: "PC-SALON".into(),
+            ..station()
+        };
+
+        assert_eq!(store_import(&bureau, logs, &me).unwrap().id, "Bureau");
+        assert!(store_import(&bureau, logs, &me)
+            .unwrap_err()
+            .contains("already imported"));
+        let own = dir.join("own.zip");
+        zip_of(&own, &[("station.json", &json("Salon", "PC-SALON"))]);
+        assert!(store_import(&own, logs, &me)
+            .unwrap_err()
+            .contains("own export"));
+
+        // A zip dropped in the folder by hand is loaded too.
+        let site = dir.join("site.zip");
+        zip_of(&site, &[("station.json", &json("Site-B", "PC-S"))]);
+        std::fs::copy(&site, imports_dir(logs).join("from-mail.zip")).unwrap();
+        let (zips, errors) = load_imports(logs);
+        let mut ids: Vec<&str> = zips.iter().map(|z| z.station.id.as_str()).collect();
+        ids.sort();
+        assert_eq!((ids, errors.len()), (vec!["Bureau", "Site-B"], 0));
+
+        assert_eq!(remove_import(logs, "Bureau", "PC-B").unwrap(), 1);
+        assert_eq!(load_imports(logs).0.len(), 1);
+
+        // Deleting every log removes the imports RustyTools wrote, not the others.
+        store_import(&bureau, logs, &me).unwrap();
+        crate::util::delete_log_dir(logs).unwrap();
+        let left: Vec<String> = std::fs::read_dir(imports_dir(logs))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["from-mail.zip"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_zip_in_the_folder_is_reported_not_fatal() {
+        let dir = temp("imports_bad");
+        let logs = dir.join("logs");
+        let logs = logs.to_str().unwrap();
+        std::fs::create_dir_all(imports_dir(logs)).unwrap();
+        std::fs::write(imports_dir(logs).join("broken.zip"), b"not a zip").unwrap();
+        let (zips, errors) = load_imports(logs);
+        assert_eq!((zips.len(), errors.len()), (0, 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

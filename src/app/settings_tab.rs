@@ -278,7 +278,8 @@ impl SettingsTab {
 
     fn delete_all_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared, busy: bool) {
         ui.weak(
-            "Delete every log file written by RustyTools. Folders are removed only when empty.",
+            "Delete every log file written by RustyTools, the imported PCs of the Console included. \
+             Folders are removed only when empty.",
         );
         ui.add_space(4.0);
         if self.delete_all_confirm {

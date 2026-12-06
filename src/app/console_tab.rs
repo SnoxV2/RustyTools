@@ -77,7 +77,8 @@ pub(super) struct ConsoleTab {
     /// Bumped on every new store.
     generation: u64,
     loading: bool,
-    imports: Vec<Arc<ImportedZip>>,
+    /// Imported station whose removal awaits confirmation.
+    remove_confirm: Option<usize>,
     /// Per station: shown everywhere, and whether some of its times are approximate.
     visible: Vec<bool>,
     approx: Vec<bool>,
@@ -107,7 +108,7 @@ impl Default for ConsoleTab {
             store: None,
             generation: 0,
             loading: false,
-            imports: Vec::new(),
+            remove_confirm: None,
             visible: Vec::new(),
             approx: Vec::new(),
             choice: Choice::Preset(1),
@@ -144,33 +145,26 @@ impl ConsoleTab {
 
     pub(super) fn on_event(&mut self, ev: LoadEvent, shared: &Shared) {
         match ev {
-            LoadEvent::Loaded(store) => {
+            LoadEvent::Loaded(store, skipped) => {
                 self.loading = false;
+                if !skipped.is_empty() {
+                    self.error = Some(format!(
+                        "Skipped in the imports folder: {}",
+                        skipped.join("; ")
+                    ));
+                }
                 self.approx = store.approx.clone();
                 // Keep the choices made for stations still there.
                 self.visible.resize(store.stations.len(), true);
                 self.store = Some(Arc::from(store));
                 self.generation += 1;
             }
-            LoadEvent::Imported(Ok(zip)) => {
-                let me = StationInfo::this_pc(&shared.config);
-                if zip.station.id == me.id && zip.station.hostname == me.hostname {
-                    self.error = Some(
-                        "This zip is this PC's own export: its logs are already here.".to_string(),
-                    );
-                    self.loading = false;
-                } else if self.imports.iter().any(|z| z.digest == zip.digest) {
-                    self.error = Some("This zip is already loaded.".to_string());
-                    self.loading = false;
-                } else {
-                    self.message = Some(format!(
-                        "Imported {} log files from {}.",
-                        zip.files.len(),
-                        zip.station.id
-                    ));
-                    self.imports.push(Arc::from(zip));
-                    self.reload(shared);
-                }
+            LoadEvent::Imported(Ok(id)) => {
+                self.message = Some(format!(
+                    "Imported {id}: kept in {}, loaded again at every start.",
+                    crate::logzip::imports_dir(&shared.config.log_dir).display()
+                ));
+                self.reload(shared);
             }
             LoadEvent::Imported(Err(e)) => {
                 self.loading = false;
@@ -184,11 +178,12 @@ impl ConsoleTab {
         self.loading = true;
         let log_dir = shared.config.log_dir.clone();
         let local = StationInfo::this_pc(&shared.config);
-        let imports = self.imports.clone();
         let tx = shared.tx.clone();
         std::thread::spawn(move || {
+            let (zips, skipped) = crate::logzip::load_imports(&log_dir);
+            let imports: Vec<Arc<ImportedZip>> = zips.into_iter().map(Arc::new).collect();
             let store = console::build(&log_dir, local, &imports);
-            let _ = tx.send(Event::Console(LoadEvent::Loaded(Box::new(store))));
+            let _ = tx.send(Event::Console(LoadEvent::Loaded(Box::new(store), skipped)));
         });
     }
 
@@ -203,9 +198,11 @@ impl ConsoleTab {
         self.loading = true;
         self.error = None;
         let tx = shared.tx.clone();
+        let log_dir = shared.config.log_dir.clone();
+        let me = StationInfo::this_pc(&shared.config);
         std::thread::spawn(move || {
-            let zip = crate::logzip::read_zip(&path).map(Box::new);
-            let _ = tx.send(Event::Console(LoadEvent::Imported(zip)));
+            let result = crate::logzip::store_import(&path, &log_dir, &me).map(|s| s.id);
+            let _ = tx.send(Event::Console(LoadEvent::Imported(result)));
         });
     }
 
@@ -225,7 +222,7 @@ impl ConsoleTab {
                     });
                     return;
                 };
-                self.stations_ui(ui, &store);
+                self.stations_ui(ui, &store, shared);
                 let period = self.period_ui(ui, &store);
                 ui.separator();
                 let Some(period) = period else {
@@ -249,7 +246,7 @@ impl ConsoleTab {
             ui.add_enabled_ui(!self.loading, |ui| {
                 if ui
                     .button("⟳ Reload")
-                    .on_hover_text("Read this PC's logs again (imports stay loaded)")
+                    .on_hover_text("Read this PC's logs and the imports folder again")
                     .clicked()
                 {
                     self.message = None;
@@ -282,7 +279,7 @@ impl ConsoleTab {
         error_label(ui, self.error.as_deref());
     }
 
-    fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store) {
+    fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store, shared: &Shared) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Stations:");
             for (i, station) in store.stations.iter().enumerate() {
@@ -307,6 +304,45 @@ impl ConsoleTab {
                          repeated at the DST change is ambiguous.",
                         );
                 }
+                if !station.local
+                    && ui
+                        .small_button("✖")
+                        .on_hover_text("Remove this PC and its imported logs")
+                        .clicked()
+                {
+                    self.remove_confirm = Some(i);
+                }
+                ui.add_space(8.0);
+            }
+        });
+        let Some(i) = self.remove_confirm else { return };
+        let Some(station) = store.stations.get(i) else {
+            self.remove_confirm = None;
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.colored_label(
+                theme::WARN,
+                format!("Remove {} and its imported logs?", station.info.id),
+            );
+            if ui.button("Remove").clicked() {
+                let dir = &shared.config.log_dir;
+                match crate::logzip::remove_import(dir, &station.source_id, &station.info.hostname)
+                {
+                    Ok(n) => {
+                        self.message = Some(format!(
+                            "Removed {} ({n} zip file{}).",
+                            station.info.id,
+                            if n == 1 { "" } else { "s" }
+                        ))
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                self.remove_confirm = None;
+                self.reload(shared);
+            }
+            if ui.button("Cancel").clicked() {
+                self.remove_confirm = None;
             }
         });
     }

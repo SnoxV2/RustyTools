@@ -71,8 +71,10 @@ and `cargo test` on all three systems.
   on Linux (changeable in Settings, which also opens the folder). Each line
   carries its UTC offset, so logs from PCs in other time zones line up.
   **Export logs (zip)** in Settings or the Console packs them with the
-  **Station ID** of the PC, to import in another PC's Console. Settings can
-  also delete them, or remove every file RustyTools wrote and quit.
+  **Station ID** of the PC, to import in another PC's Console. Imported zips
+  are kept in the `imports` subfolder and loaded again at every start, so
+  PCs can be added over time (a zip dropped there by hand works too). Settings
+  can also delete them, or remove every file RustyTools wrote and quit.
 - **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop

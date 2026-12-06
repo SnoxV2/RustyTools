@@ -219,8 +219,28 @@ pub fn delete_log_dir(base: &str) -> Result<(), String> {
         // Non-recursive on purpose: fails (and is ignored) when other files remain.
         let _ = std::fs::remove_dir(dir.join(sub));
     }
+    // Imported PCs: only the zips the Console copied there.
+    let imports = dir.join(IMPORTS);
+    if let Ok(entries) = std::fs::read_dir(&imports) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_our_import(&entry.file_name().to_string_lossy()) {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&imports);
     let _ = std::fs::remove_dir(&dir);
     Ok(())
+}
+
+/// Subfolder of the log folder where the Console keeps imported PCs' zips.
+pub(crate) const IMPORTS: &str = "imports";
+
+/// A zip the Console import copied (others there were put by hand).
+pub(crate) fn is_our_import(name: &str) -> bool {
+    name.starts_with("import_") && name.ends_with(".zip")
 }
 
 /// Builds a system command. On Windows, without a console window and by full

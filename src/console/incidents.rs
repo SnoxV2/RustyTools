@@ -558,6 +558,7 @@ mod tests {
                 exported_utc: String::new(),
             },
             local: false,
+            source_id: id.into(),
         }
     }
 
