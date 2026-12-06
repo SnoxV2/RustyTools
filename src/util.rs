@@ -160,7 +160,7 @@ pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
 const LOG_FILES: [(&str, &[&str]); 8] = [
     ("ping", &["ping_"]),
     ("traceroute", &["discovery_", "mtr_"]),
-    ("dns", &["dns_"]),
+    ("dns", &["dns_", "dnsmon_"]),
     ("arp", &["arp_"]),
     ("netconfig", &["netconfig_"]),
     ("packet", &["packet_"]),

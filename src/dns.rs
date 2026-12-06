@@ -7,7 +7,9 @@ use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use std::net::SocketAddr;
@@ -30,6 +32,8 @@ pub struct DnsAnswer {
     pub records: Vec<String>,
     pub duration_ms: f64,
     pub error: Option<String>,
+    /// The server did not answer in time (TIMEOUT in the monitoring CSV).
+    pub timed_out: bool,
 }
 
 pub enum DnsEvent {
@@ -107,17 +111,68 @@ pub struct DnsParams {
     pub use_system: bool,
     pub custom: Vec<IpAddr>,
     pub source: util::SourceConfig,
+    /// Monitoring: run the same queries again at this interval until
+    /// stopped, logging every answer to a CSV.
+    pub repeat: Option<Duration>,
+}
+
+pub struct DnsSession {
+    pub log_file: PathBuf,
+    stop: Arc<AtomicBool>,
+}
+
+impl DnsSession {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+const CSV_HEADER: &str = "timestamp;server;type;query;status;rtt_ms;answer";
+
+/// One line of the monitoring CSV (see `CSV_HEADER`).
+pub(crate) fn csv_line(timestamp: &str, a: &DnsAnswer) -> String {
+    let status = match &a.error {
+        None => "OK".to_string(),
+        Some(_) if a.timed_out => "TIMEOUT".to_string(),
+        Some(e) => format!("ERROR: {}", e.replace(';', ",")),
+    };
+    format!(
+        "{timestamp};{};{};{};{status};{:.3};{}",
+        a.server,
+        a.rtype,
+        a.query,
+        a.duration_ms,
+        a.records.join(", ").replace(';', ",")
+    )
+}
+
+/// Where answers go: the text log of a one-shot run, or the monitoring CSV.
+struct DnsLog {
+    file: File,
+    csv: bool,
+}
+
+impl DnsLog {
+    fn write(&mut self, a: &DnsAnswer) {
+        if self.csv {
+            let _ = writeln!(self.file, "{}", csv_line(&util::now_log_str(), a));
+            let _ = self.file.flush();
+        } else {
+            log_answer(&mut self.file, a);
+        }
+    }
 }
 
 /// Runs every query (target × server) in a background thread; one log file
 /// per run in logs/dns/. Returns the log file path.
-pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<PathBuf, String> {
+pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<DnsSession, String> {
     let DnsParams {
         targets,
         rtype,
         use_system,
         custom,
         source,
+        repeat,
     } = params;
     if targets.is_empty() {
         return Err("Enter at least one name or IP to resolve.".to_string());
@@ -129,26 +184,44 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
         .map_err(|_| format!("unsupported record type: {rtype}"))?;
     let dir = util::ensure_log_dir(log_dir, "dns")
         .map_err(|e| format!("failed to create log directory: {e}"))?;
-    let path = dir.join(format!("dns_{}.log", util::now_file_str()));
+    let csv = repeat.is_some();
+    let path = if csv {
+        dir.join(format!("dnsmon_{}.csv", util::now_file_str()))
+    } else {
+        dir.join(format!("dns_{}.log", util::now_file_str()))
+    };
     let mut file = File::create(&path)
         .map_err(|e| format!("failed to create log file {}: {e}", path.display()))?;
+    if csv {
+        let _ = writeln!(file, "{CSV_HEADER}");
+    }
+    let mut file = DnsLog { file, csv };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
 
     std::thread::spawn(move || {
         let mut opts = ResolverOpts::default();
         opts.timeout = Duration::from_secs(3);
         opts.attempts = 1;
+        if csv {
+            // Monitoring watches the servers: an answer from the cache
+            // would hide a server that stopped answering.
+            opts.cache_size = 0;
+        }
 
         let mut servers: Vec<(String, Resolver)> = Vec::new();
         if use_system {
             match system_resolver(&opts) {
                 Ok((resolver, ips)) => {
                     let list: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
-                    let _ = writeln!(
-                        file,
-                        "[{}] system DNS servers: {}",
-                        util::now_log_str(),
-                        list.join(", ")
-                    );
+                    if !csv {
+                        let _ = writeln!(
+                            file.file,
+                            "[{}] system DNS servers: {}",
+                            util::now_log_str(),
+                            list.join(", ")
+                        );
+                    }
                     let _ = tx.send(Event::Dns(DnsEvent::SystemServers(ips)));
                     servers.push(("system".to_string(), resolver));
                 }
@@ -182,52 +255,63 @@ pub fn start(params: DnsParams, log_dir: &str, tx: Sender<Event>) -> Result<Path
             }
         }
 
-        for target in &targets {
-            for (label, resolver) in &servers {
-                let started = Instant::now();
-                // An IP as input means a reverse (PTR) lookup, whatever the
-                // selected record type.
-                let (effective_type, result) = match target.parse::<IpAddr>() {
-                    Ok(ip) => (
-                        "PTR".to_string(),
-                        resolver.reverse_lookup(ip).map_err(|e| e.to_string()),
-                    ),
-                    Err(_) => (
-                        rtype.clone(),
-                        resolver
-                            .lookup(target.as_str(), record_type)
-                            .map_err(|e| e.to_string()),
-                    ),
-                };
-                let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
-                let answer = match result {
-                    Ok(records) => DnsAnswer {
-                        timestamp: util::now_str(),
-                        query: target.clone(),
-                        rtype: effective_type,
-                        server: label.clone(),
-                        records,
-                        duration_ms,
-                        error: None,
-                    },
-                    Err(e) => DnsAnswer {
-                        timestamp: util::now_str(),
-                        query: target.clone(),
-                        rtype: effective_type,
-                        server: label.clone(),
-                        records: Vec::new(),
-                        duration_ms,
-                        error: Some(e),
-                    },
-                };
-                log_answer(&mut file, &answer);
-                let _ = tx.send(Event::Dns(DnsEvent::Answer(answer)));
+        'rounds: loop {
+            let round = Instant::now();
+            for target in &targets {
+                for (label, resolver) in &servers {
+                    if stopped.load(Ordering::SeqCst) {
+                        break 'rounds;
+                    }
+                    let started = Instant::now();
+                    // An IP as input means a reverse (PTR) lookup, whatever the
+                    // selected record type.
+                    let (effective_type, result) = match target.parse::<IpAddr>() {
+                        Ok(ip) => ("PTR".to_string(), resolver.reverse_lookup(ip)),
+                        Err(_) => (rtype.clone(), resolver.lookup(target.as_str(), record_type)),
+                    };
+                    let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let answer = match result {
+                        Ok(records) => DnsAnswer {
+                            timestamp: util::now_str(),
+                            query: target.clone(),
+                            rtype: effective_type,
+                            server: label.clone(),
+                            records,
+                            duration_ms,
+                            error: None,
+                            timed_out: false,
+                        },
+                        Err(e) => DnsAnswer {
+                            timestamp: util::now_str(),
+                            query: target.clone(),
+                            rtype: effective_type,
+                            server: label.clone(),
+                            records: Vec::new(),
+                            duration_ms,
+                            timed_out: matches!(e, NetError::Timeout),
+                            error: Some(e.to_string()),
+                        },
+                    };
+                    file.write(&answer);
+                    let _ = tx.send(Event::Dns(DnsEvent::Answer(answer)));
+                }
+            }
+            let Some(every) = repeat else { break };
+            // Short naps, so that Stop is quick.
+            while round.elapsed() < every {
+                if stopped.load(Ordering::SeqCst) {
+                    break 'rounds;
+                }
+                std::thread::sleep(Duration::from_millis(100).min(every - round.elapsed()));
             }
         }
         let _ = tx.send(Event::Dns(DnsEvent::Done));
     });
 
-    Ok(path)
+    Ok(DnsSession {
+        log_file: path,
+        stop,
+    })
 }
 
 /// The resolver of the "system DNS" mode, and the servers it queries.
@@ -300,7 +384,7 @@ pub(crate) fn is_real_dns_server(ip: &IpAddr) -> bool {
 }
 
 /// Logs and reports a resolver that could not be set up for `server`.
-fn setup_error(file: &mut File, tx: &Sender<Event>, rtype: &str, server: &str, error: String) {
+fn setup_error(file: &mut DnsLog, tx: &Sender<Event>, rtype: &str, server: &str, error: String) {
     let answer = DnsAnswer {
         timestamp: util::now_str(),
         query: "(resolver setup)".to_string(),
@@ -309,8 +393,9 @@ fn setup_error(file: &mut File, tx: &Sender<Event>, rtype: &str, server: &str, e
         records: Vec::new(),
         duration_ms: 0.0,
         error: Some(error),
+        timed_out: false,
     };
-    log_answer(file, &answer);
+    file.write(&answer);
     let _ = tx.send(Event::Dns(DnsEvent::Answer(answer)));
 }
 
@@ -334,6 +419,80 @@ fn log_answer(file: &mut File, a: &DnsAnswer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test -- --ignored live_dns_monitoring --nocapture`
+    #[test]
+    #[ignore = "needs network access"]
+    fn live_dns_monitoring_logs_and_stops_quickly() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = std::env::temp_dir().join(format!("rt_live_dnsmon_{}", std::process::id()));
+        let params = DnsParams {
+            targets: vec!["google.fr".into()],
+            rtype: "A".into(),
+            use_system: false,
+            custom: vec!["8.8.8.8".parse().unwrap()],
+            source: util::SourceConfig::default(),
+            repeat: Some(Duration::from_secs(1)),
+        };
+        let session = start(params, dir.to_str().unwrap(), tx).unwrap();
+        std::thread::sleep(Duration::from_millis(3500));
+        let asked = Instant::now();
+        session.stop();
+        while !matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Dns(DnsEvent::Done))
+        ) {}
+        let stop_took = asked.elapsed();
+        let text = std::fs::read_to_string(&session.log_file).unwrap();
+        eprintln!("{text}stop took {stop_took:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(CSV_HEADER));
+        let rows: Vec<&str> = lines.collect();
+        assert!((3..=5).contains(&rows.len()), "{} rows", rows.len());
+        assert!(rows.iter().all(|r| r.contains(";8.8.8.8;A;google.fr;OK;")));
+        // Every round must ask the server, not the resolver's cache.
+        let rtt = |r: &&str| r.split(';').nth(5).unwrap().parse::<f64>().unwrap();
+        assert!(rows.iter().all(|r| rtt(r) >= 1.0), "answered from cache");
+        assert!(stop_took < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn monitoring_csv_lines() {
+        let ok = DnsAnswer {
+            timestamp: String::new(),
+            query: "google.fr".into(),
+            rtype: "A".into(),
+            server: "8.8.8.8".into(),
+            records: vec!["1.2.3.4".into(), "v=spf1; a".into()],
+            duration_ms: 17.66,
+            error: None,
+            timed_out: false,
+        };
+        assert_eq!(
+            csv_line("T", &ok),
+            "T;8.8.8.8;A;google.fr;OK;17.660;1.2.3.4, v=spf1, a"
+        );
+        let timeout = DnsAnswer {
+            error: Some("request timed out".into()),
+            timed_out: true,
+            records: vec![],
+            ..ok
+        };
+        assert_eq!(
+            csv_line("T", &timeout),
+            "T;8.8.8.8;A;google.fr;TIMEOUT;17.660;"
+        );
+        let nx = DnsAnswer {
+            error: Some("no record found; NXDomain".into()),
+            timed_out: false,
+            ..timeout
+        };
+        assert_eq!(
+            csv_line("T", &nx),
+            "T;8.8.8.8;A;google.fr;ERROR: no record found, NXDomain;17.660;"
+        );
+    }
 
     #[test]
     fn windows_placeholder_dns_servers_are_rejected() {

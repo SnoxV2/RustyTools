@@ -21,6 +21,7 @@ pub struct AppConfig {
     pub dns_use_system: bool,
     pub dns_custom_servers: String,
     pub dns_record_type: String,
+    pub dns_monitor_interval_s: f32,
     pub mtu_target: String,
     pub mtu_max: u16,
     pub mtu_attempts: u8,
@@ -59,6 +60,7 @@ impl Default for AppConfig {
             // often already is 1.1.1.1 or the router).
             dns_custom_servers: "8.8.8.8".to_string(),
             dns_record_type: "A".to_string(),
+            dns_monitor_interval_s: 5.0,
             mtu_target: "1.1.1.1".to_string(),
             mtu_max: 1500,
             mtu_attempts: 3,
