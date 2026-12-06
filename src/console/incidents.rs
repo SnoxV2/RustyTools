@@ -123,20 +123,25 @@ pub fn incidents(
     let episodes = episodes(store, &shown, from_ms, to_ms, t);
     // Episodes that start together are one incident: the window absorbs
     // the clock difference between PCs and the spread of probe times.
+    // Outages, latency spikes and hosts that never answered are grouped
+    // apart: one starting by chance with another says nothing about it.
+    let class = |ep: &Episode| (answered(store, ep), ep.problem == Problem::Latency);
     let mut out = Vec::new();
-    let mut group: Vec<&Episode> = Vec::new();
-    for ep in &episodes {
-        if group
-            .last()
-            .is_some_and(|last| ep.start - last.start > t.window_ms)
-        {
-            out.push(classify(store, &group, &episodes, &shown, t));
-            group.clear();
+    for c in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut group: Vec<&Episode> = Vec::new();
+        for ep in episodes.iter().filter(|ep| class(ep) == c) {
+            if group
+                .last()
+                .is_some_and(|last| ep.start - last.start > t.window_ms)
+            {
+                out.push(classify(store, &group, &episodes, &shown, t));
+                group.clear();
+            }
+            group.push(ep);
         }
-        group.push(ep);
-    }
-    if !group.is_empty() {
-        out.push(classify(store, &group, &episodes, &shown, t));
+        if !group.is_empty() {
+            out.push(classify(store, &group, &episodes, &shown, t));
+        }
     }
     out.sort_by_key(|i| {
         (
@@ -147,6 +152,14 @@ pub fn incidents(
         )
     });
     out
+}
+
+/// Whether the episode's target answered at least once in its session.
+fn answered(store: &Store, ep: &Episode) -> bool {
+    store
+        .coverage
+        .get(&(ep.station, ep.target, ep.dns, ep.session))
+        .is_some_and(|c| c.answered)
 }
 
 /// Loss, DNS failure and latency spike episodes, by start time.
@@ -235,12 +248,6 @@ fn classify(
         let map = if ep.dns { &mut dns } else { &mut targets };
         map.entry(ep.station).or_default().insert(ep.target);
     }
-    let answered = |ep: &Episode| {
-        store
-            .coverage
-            .get(&(ep.station, ep.target, ep.dns, ep.session))
-            .is_some_and(|c| c.answered)
-    };
     // What a station was watching then: sampled around that time, answering
     // in that session, and not already down since before (a dead target
     // says nothing new).
@@ -291,7 +298,7 @@ fn classify(
         count.values().any(|n| *n >= 2)
     };
     // Hosts that never answered in their session are not an outage.
-    let never_answered = group.iter().all(|ep| !answered(ep));
+    let never_answered = group.iter().all(|ep| !answered(store, ep));
     let scope = if never_answered {
         Scope::SomeTargetsOneStation
     } else if lost_all.len() >= 2 && !strong.is_empty() {
@@ -679,6 +686,51 @@ mod tests {
             e.contains("never answered") && e.contains("ICMP filtered"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_dead_host_pinged_during_an_outage_elsewhere_stays_apart() {
+        let mut store = Store::default();
+        two_targets(&mut store, "A", &[], &[60]);
+        two_targets(&mut store, "B", &[], &[60]);
+        store.add_files(
+            station("C"),
+            [dead_session("192.168.10.10", "1", 60, 90)].into_iter(),
+        );
+        let found = run(&store);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].scope, Scope::SameTargetManyStations);
+        assert_eq!(found[0].stations.len(), 2, "{found:#?}");
+        assert!(
+            !found[0].explanation.contains("192.168.10.10"),
+            "{found:#?}"
+        );
+        assert!(
+            found[1].explanation.contains("never answered from C"),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_spike_during_an_outage_elsewhere_is_its_own_incident() {
+        let mut store = Store::default();
+        let spike = |s: i64| Some(if s == 60 { 250.0 } else { 10.0 });
+        store.add_files(
+            station("A"),
+            [ping("1.1.1.1", 0, spike), ping("8.8.8.8", 0, lost_at(&[]))].into_iter(),
+        );
+        two_targets(&mut store, "B", &[60], &[60]);
+        let found = run(&store);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(
+            (found[0].problem, found[0].stations.len()),
+            (Problem::Loss, 1)
+        );
+        assert_eq!(
+            (found[1].problem, found[1].stations.len()),
+            (Problem::Latency, 1)
+        );
+        assert!(found[1].explanation.contains("latency spike"), "{found:#?}");
     }
 
     #[test]
