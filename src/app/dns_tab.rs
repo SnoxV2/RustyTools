@@ -185,7 +185,7 @@ impl DnsTab {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.monitor, "Monitor every")
                     .on_hover_text(
-                        "Repeat the queries until stopped and log every answer to a CSV,                          so that DNS failures show in the Console next to ping losses.",
+                        "Repeat the queries until stopped and log every answer to a CSV, so that DNS failures show in the Console next to ping losses.",
                     );
                 if ui
                     .add(

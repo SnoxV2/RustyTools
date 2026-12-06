@@ -40,6 +40,8 @@ pub struct AppConfig {
     pub speed_bidir: bool,
     /// Server mode.
     pub speed_server_port: u16,
+    /// Console: load this PC's own logs too (off: only imported PCs).
+    pub console_include_local: bool,
     /// Console: problems closer than this are one incident.
     pub console_window_s: f32,
     /// Console: a latency spike is above this x the median of the minute before...
@@ -79,6 +81,7 @@ impl Default for AppConfig {
             speed_udp_mbps: 100,
             speed_bidir: false,
             speed_server_port: crate::speedtest::IPERF_PORT,
+            console_include_local: false,
             console_window_s: 2.0,
             console_spike_factor: 3.0,
             console_spike_min_ms: 50.0,

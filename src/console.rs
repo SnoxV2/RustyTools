@@ -260,11 +260,17 @@ pub fn build(
     log_dir: &str,
     local: StationInfo,
     imports: &[Arc<crate::logzip::ImportedZip>],
+    include_local: bool,
 ) -> Store {
     // The same station ID and hostname is the same PC: a later export of it
     // adds only its new files, and this PC's own export adds nothing.
     let same_pc = |a: &StationInfo, b: &StationInfo| a.id == b.id && a.hostname == b.hostname;
-    let mut store = Store::load_local(log_dir, local.clone());
+    // This PC is often only the analysis desk, not part of the test.
+    let mut store = if include_local {
+        Store::load_local(log_dir, local.clone())
+    } else {
+        Store::default()
+    };
     // Each imported PC: its station, its index, the files already added.
     let mut seen: Vec<(StationInfo, u16, FileNames)> = Vec::new();
     for zip in imports {
@@ -548,6 +554,7 @@ mod tests {
                 zip("Bureau", "PC-3"),
                 zip("Salon", "PC-4"),
             ],
+            true,
         );
         let ids: Vec<&str> = store.stations.iter().map(|s| s.info.id.as_str()).collect();
         assert_eq!(ids, ["Salon", "Salon (2)", "Bureau", "Salon (3)"]);
@@ -575,6 +582,7 @@ mod tests {
             "Z:/no/such/dir",
             station("Salon", "+01:00", true).info,
             &[monday, friday],
+            true,
         );
         let ids: Vec<&str> = store.stations.iter().map(|s| s.info.id.as_str()).collect();
         assert_eq!(ids, ["Salon", "Bureau"]);
@@ -590,6 +598,7 @@ mod tests {
             "Z:/no/such/dir",
             station("Salon", "+01:00", true).info,
             &[own],
+            true,
         );
         assert_eq!((store.stations.len(), store.events.len()), (1, 0));
     }
@@ -622,6 +631,36 @@ mod tests {
         );
         let dest: Vec<bool> = store.events.iter().map(|e| e.is_destination).collect();
         assert_eq!(dest, [false, true]);
+    }
+
+    #[test]
+    fn this_pc_is_left_out_unless_asked() {
+        let dir = std::env::temp_dir().join(format!("rt_console_local_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ping")).unwrap();
+        std::fs::write(
+            dir.join("ping").join("ping_x.csv"),
+            "timestamp;target;ip;seq;status;rtt_ms;jitter_ms
+2026-12-06 15:30:04.000 +01:00;8.8.8.8;8.8.8.8;1;OK;1.000;
+",
+        )
+        .unwrap();
+        let client = std::sync::Arc::new(crate::logzip::ImportedZip {
+            station: station("Client-1", "+01:00", false).info,
+            files: vec![],
+            digest: [0; 32],
+        });
+        let me = station("Salon", "+01:00", true).info;
+        let log_dir = dir.to_str().unwrap();
+        let without = build(log_dir, me.clone(), std::slice::from_ref(&client), false);
+        let ids: Vec<&str> = without
+            .stations
+            .iter()
+            .map(|s| s.info.id.as_str())
+            .collect();
+        assert_eq!((ids, without.events.len()), (vec!["Client-1"], 0));
+        let with = build(log_dir, me, &[client], true);
+        assert_eq!((with.stations.len(), with.events.len()), (2, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

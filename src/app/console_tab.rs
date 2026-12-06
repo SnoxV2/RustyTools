@@ -178,11 +178,12 @@ impl ConsoleTab {
         self.loading = true;
         let log_dir = shared.config.log_dir.clone();
         let local = StationInfo::this_pc(&shared.config);
+        let include_local = shared.config.console_include_local;
         let tx = shared.tx.clone();
         std::thread::spawn(move || {
             let (zips, skipped) = crate::logzip::load_imports(&log_dir);
             let imports: Vec<Arc<ImportedZip>> = zips.into_iter().map(Arc::new).collect();
-            let store = console::build(&log_dir, local, &imports);
+            let store = console::build(&log_dir, local, &imports, include_local);
             let _ = tx.send(Event::Console(LoadEvent::Loaded(Box::new(store), skipped)));
         });
     }
@@ -279,16 +280,28 @@ impl ConsoleTab {
         error_label(ui, self.error.as_deref());
     }
 
-    fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store, shared: &Shared) {
+    fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store, shared: &mut Shared) {
+        let mut include_changed = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Stations:");
+            // This PC is loaded only when asked: it is often just the desk
+            // where clients' logs are analysed.
+            let me = shared.config.station_name();
+            include_changed = ui
+                .checkbox(&mut shared.config.console_include_local, format!("{me} (this PC)"))
+                .on_hover_text("Include this computer's own logs. Leave it off when this PC is not part of the test.")
+                .changed();
+            if let Some(i) = store.stations.iter().position(|s| s.local) {
+                if self.approx[i] {
+                    ui.colored_label(theme::WARN, "⚠ approximate time");
+                }
+            }
+            ui.add_space(8.0);
             for (i, station) in store.stations.iter().enumerate() {
-                let label = if station.local {
-                    format!("{} (this PC)", station.info.id)
-                } else {
-                    station.info.id.clone()
-                };
-                ui.checkbox(&mut self.visible[i], label)
+                if station.local {
+                    continue;
+                }
+                ui.checkbox(&mut self.visible[i], station.info.id.clone())
                     .on_hover_text(format!(
                         "{} · {} · RustyTools {} · UTC{}",
                         station.info.hostname,
@@ -304,9 +317,8 @@ impl ConsoleTab {
                          repeated at the DST change is ambiguous.",
                         );
                 }
-                if !station.local
-                    && ui
-                        .small_button("✖")
+                if ui
+                    .small_button("✖")
                         .on_hover_text("Remove this PC and its imported logs")
                         .clicked()
                 {
@@ -315,6 +327,15 @@ impl ConsoleTab {
                 ui.add_space(8.0);
             }
         });
+        if include_changed {
+            shared.config_changed();
+            self.reload(shared);
+        }
+        if store.stations.is_empty() {
+            ui.weak(
+                "No station loaded: import the zips exported from the PCs to compare (Import zip), or tick this PC to include its own logs.",
+            );
+        }
         let Some(i) = self.remove_confirm else { return };
         let Some(station) = store.stations.get(i) else {
             self.remove_confirm = None;
