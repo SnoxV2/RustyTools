@@ -1,0 +1,568 @@
+//! Console page: this PC's logs and zips imported from other PCs, on one
+//! timeline. Incidents first, then graphs, then every raw line.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+
+use super::{error_label, Shared};
+use crate::app::Event;
+use crate::console::{self, Kind, LoadEvent, LogEvent, Period, Store, Tool};
+use crate::logzip::{ImportedZip, StationInfo};
+use crate::theme;
+
+const PRESETS: [(&str, Option<u64>); 5] = [
+    ("15 min", Some(15 * 60)),
+    ("1 h", Some(3600)),
+    ("6 h", Some(6 * 3600)),
+    ("24 h", Some(24 * 3600)),
+    ("All", None),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    /// Index in PRESETS.
+    Preset(usize),
+    Custom,
+    Around,
+}
+
+/// What the filtered timeline was computed from: recomputed when it changes.
+#[derive(Clone, PartialEq)]
+struct FilterKey {
+    generation: u64,
+    period: Period,
+    visible: Vec<bool>,
+    tool: Option<Tool>,
+    target: String,
+    problems_only: bool,
+}
+
+pub(super) struct ConsoleTab {
+    store: Option<Arc<Store>>,
+    /// Bumped on every new store.
+    generation: u64,
+    loading: bool,
+    imports: Vec<Arc<ImportedZip>>,
+    /// Per station: shown everywhere, and whether some of its times are approximate.
+    visible: Vec<bool>,
+    approx: Vec<bool>,
+    choice: Choice,
+    custom_from: String,
+    custom_to: String,
+    around_time: String,
+    around_margin_min: u32,
+    tool: Option<Tool>,
+    target: String,
+    problems_only: bool,
+    /// Indices in `store.events` of the timeline rows.
+    rows: Vec<u32>,
+    rows_key: Option<FilterKey>,
+    message: Option<String>,
+    error: Option<String>,
+}
+
+impl Default for ConsoleTab {
+    fn default() -> Self {
+        ConsoleTab {
+            store: None,
+            generation: 0,
+            loading: false,
+            imports: Vec::new(),
+            visible: Vec::new(),
+            approx: Vec::new(),
+            choice: Choice::Preset(1),
+            custom_from: String::new(),
+            custom_to: String::new(),
+            around_time: String::new(),
+            around_margin_min: 5,
+            tool: None,
+            target: String::new(),
+            problems_only: false,
+            rows: Vec::new(),
+            rows_key: None,
+            message: None,
+            error: None,
+        }
+    }
+}
+
+impl ConsoleTab {
+    pub(super) fn is_busy(&self) -> bool {
+        self.loading
+    }
+
+    pub(super) fn on_event(&mut self, ev: LoadEvent, shared: &Shared) {
+        match ev {
+            LoadEvent::Loaded(store) => {
+                self.loading = false;
+                self.approx = (0..store.stations.len())
+                    .map(|s| {
+                        store
+                            .events
+                            .iter()
+                            .any(|e| usize::from(e.station) == s && e.approx_time)
+                    })
+                    .collect();
+                // Keep the choices made for stations still there.
+                self.visible.resize(store.stations.len(), true);
+                self.store = Some(Arc::from(store));
+                self.generation += 1;
+            }
+            LoadEvent::Imported(Ok(zip)) => {
+                if self.imports.iter().any(|z| z.digest == zip.digest) {
+                    self.error = Some("This zip is already loaded.".to_string());
+                    self.loading = false;
+                } else {
+                    self.message = Some(format!(
+                        "Imported {} log files from {}.",
+                        zip.files.len(),
+                        zip.station.id
+                    ));
+                    self.imports.push(Arc::from(zip));
+                    self.reload(shared);
+                }
+            }
+            LoadEvent::Imported(Err(e)) => {
+                self.loading = false;
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// Reads this PC's logs again, plus every import, in the background.
+    fn reload(&mut self, shared: &Shared) {
+        self.loading = true;
+        let log_dir = shared.config.log_dir.clone();
+        let local = StationInfo::this_pc(&shared.config);
+        let imports = self.imports.clone();
+        let tx = shared.tx.clone();
+        std::thread::spawn(move || {
+            let store = console::build(&log_dir, local, &imports);
+            let _ = tx.send(Event::Console(LoadEvent::Loaded(Box::new(store))));
+        });
+    }
+
+    fn import(&mut self, shared: &Shared) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import logs exported from another PC")
+            .add_filter("Zip", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        self.loading = true;
+        self.error = None;
+        let tx = shared.tx.clone();
+        std::thread::spawn(move || {
+            let zip = crate::logzip::read_zip(&path).map(Box::new);
+            let _ = tx.send(Event::Console(LoadEvent::Imported(zip)));
+        });
+    }
+
+    pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared) {
+        if self.store.is_none() && !self.loading {
+            self.reload(shared);
+        }
+        egui::CentralPanel::default()
+            .frame(theme::central_frame())
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                self.toolbar(ui, shared);
+                let Some(store) = self.store.clone() else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Loading logs…");
+                    });
+                    return;
+                };
+                self.stations_ui(ui, &store);
+                let period = self.period_ui(ui, &store);
+                ui.separator();
+                let Some(period) = period else {
+                    ui.colored_label(theme::DANGER, "Enter a valid period.");
+                    return;
+                };
+                self.timeline_ui(ui, &store, period);
+            });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        ui.horizontal(|ui| {
+            ui.heading("Console");
+            ui.add_space(12.0);
+            ui.add_enabled_ui(!self.loading, |ui| {
+                if ui
+                    .button("⟳ Reload")
+                    .on_hover_text("Read this PC's logs again (imports stay loaded)")
+                    .clicked()
+                {
+                    self.message = None;
+                    self.error = None;
+                    self.reload(shared);
+                }
+                if ui
+                    .button("📥 Import zip")
+                    .on_hover_text("Logs exported from another PC (Settings > Export logs)")
+                    .clicked()
+                {
+                    self.import(shared);
+                }
+            });
+            if self.loading {
+                ui.spinner();
+            }
+        });
+        if let Some(m) = &self.message {
+            ui.weak(m);
+        }
+        error_label(ui, self.error.as_deref());
+    }
+
+    fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Stations:");
+            for (i, station) in store.stations.iter().enumerate() {
+                let label = if station.local {
+                    format!("{} (this PC)", station.info.id)
+                } else {
+                    station.info.id.clone()
+                };
+                ui.checkbox(&mut self.visible[i], label)
+                    .on_hover_text(format!(
+                        "{} · {} · RustyTools {} · UTC{}",
+                        station.info.hostname,
+                        station.info.os,
+                        station.info.version,
+                        station.info.utc_offset
+                    ));
+                if self.approx[i] {
+                    ui.colored_label(theme::WARN, "⚠ approximate time")
+                        .on_hover_text(
+                            "Some logs of this station were written before RustyTools noted the \
+                         UTC offset: they are read in the station's time zone, and the hour \
+                         repeated at the DST change is ambiguous.",
+                        );
+                }
+            }
+        });
+    }
+
+    /// The period bar. None when the custom or "around" fields are not valid.
+    fn period_ui(&mut self, ui: &mut egui::Ui, store: &Store) -> Option<Period> {
+        let last = store.events.last().map_or(0, |e| e.at_ms);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Period:");
+            for (i, (label, _)) in PRESETS.iter().enumerate() {
+                ui.selectable_value(&mut self.choice, Choice::Preset(i), *label);
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.choice, Choice::Custom, "From");
+            let from = date_field(
+                ui,
+                &mut self.custom_from,
+                self.choice == Choice::Custom,
+                "2026-12-06 18:25:00",
+            );
+            ui.label("to");
+            let to = date_field(
+                ui,
+                &mut self.custom_to,
+                self.choice == Choice::Custom,
+                "2026-12-06 18:40:00",
+            );
+            ui.separator();
+            ui.selectable_value(&mut self.choice, Choice::Around, "Around");
+            let at = time_field(
+                ui,
+                &mut self.around_time,
+                self.choice == Choice::Around,
+                last,
+            );
+            ui.label("±");
+            ui.add(
+                egui::DragValue::new(&mut self.around_margin_min)
+                    .range(1..=1440)
+                    .suffix(" min"),
+            );
+            match self.choice {
+                Choice::Preset(i) => Some(match PRESETS[i].1 {
+                    Some(secs) => console::preset(last, Duration::from_secs(secs)),
+                    None => Period {
+                        from_ms: i64::MIN,
+                        to_ms: i64::MAX,
+                    },
+                }),
+                Choice::Custom => Some(Period {
+                    from_ms: from?,
+                    to_ms: to?,
+                }),
+                Choice::Around => Some(console::around(
+                    at?,
+                    Duration::from_secs(u64::from(self.around_margin_min) * 60),
+                )),
+            }
+        })
+        .inner
+    }
+
+    fn timeline_ui(&mut self, ui: &mut egui::Ui, store: &Store, period: Period) {
+        ui.horizontal(|ui| {
+            ui.strong("Timeline");
+            ui.add_space(8.0);
+            egui::ComboBox::from_id_salt("console_tool")
+                .selected_text(self.tool.map_or("All tools", tool_label))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.tool, None, "All tools");
+                    for tool in ALL_TOOLS {
+                        ui.selectable_value(&mut self.tool, Some(tool), tool_label(tool));
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.target)
+                    .hint_text("target contains…")
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(160.0),
+            );
+            ui.checkbox(&mut self.problems_only, "Problems only");
+        });
+        let key = FilterKey {
+            generation: self.generation,
+            period,
+            visible: self.visible.clone(),
+            tool: self.tool,
+            target: self.target.trim().to_lowercase(),
+            problems_only: self.problems_only,
+        };
+        if self.rows_key.as_ref() != Some(&key) {
+            self.rows = filter_rows(store, &key);
+            self.rows_key = Some(key);
+        }
+        if self.rows.is_empty() {
+            ui.weak("No logs in this period.");
+            return;
+        }
+        ui.weak(format!("{} lines", self.rows.len()));
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        egui::ScrollArea::both()
+            .id_salt("console_timeline")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, self.rows.len(), |ui, range| {
+                egui::Grid::new("console_rows")
+                    .striped(true)
+                    .num_columns(5)
+                    .min_col_width(60.0)
+                    .start_row(range.start)
+                    .show(ui, |ui| {
+                        for &i in &self.rows[range] {
+                            row_ui(ui, store, &store.events[i as usize]);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+}
+
+const ALL_TOOLS: [Tool; 10] = [
+    Tool::Ping,
+    Tool::Trace,
+    Tool::TraceDiscovery,
+    Tool::DnsMonitor,
+    Tool::Dns,
+    Tool::Arp,
+    Tool::Mtu,
+    Tool::Packet,
+    Tool::NetConfig,
+    Tool::Speedtest,
+];
+
+fn tool_label(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Ping => "Ping",
+        Tool::Trace => "Traceroute",
+        Tool::TraceDiscovery => "Traceroute discovery",
+        Tool::Dns => "DNS",
+        Tool::DnsMonitor => "DNS monitoring",
+        Tool::Arp => "ARP",
+        Tool::Mtu => "MTU",
+        Tool::Packet => "Packet sender",
+        Tool::NetConfig => "Network config",
+        Tool::Speedtest => "Speedtest",
+    }
+}
+
+fn is_problem(e: &LogEvent) -> bool {
+    matches!(e.kind, Kind::Lost | Kind::DnsFail)
+}
+
+fn filter_rows(store: &Store, key: &FilterKey) -> Vec<u32> {
+    let first = store
+        .events
+        .partition_point(|e| e.at_ms < key.period.from_ms);
+    store.events[first..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, e)| e.at_ms <= key.period.to_ms)
+        .filter(|(_, e)| {
+            key.visible
+                .get(usize::from(e.station))
+                .copied()
+                .unwrap_or(false)
+        })
+        .filter(|(_, e)| key.tool.is_none_or(|t| t == e.tool))
+        .filter(|(_, e)| !key.problems_only || is_problem(e))
+        .filter(|(_, e)| {
+            key.target.is_empty() || store.name(e.target).to_lowercase().contains(&key.target)
+        })
+        .map(|(i, _)| (first + i) as u32)
+        .collect()
+}
+
+fn local_time(at_ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::from_timestamp_millis(at_ms).map(|t| t.with_timezone(&chrono::Local))
+}
+
+/// The text of a timeline row, built from what the line recorded.
+fn message(store: &Store, e: &LogEvent) -> String {
+    let text = e.text.map(|id| store.name(id)).unwrap_or("");
+    let hop = match (e.tool, e.hop) {
+        (Tool::Trace, Some(hop)) => format!("hop {hop} {text}  "),
+        _ => String::new(),
+    };
+    match e.kind {
+        Kind::Ok { rtt_us } if e.tool == Tool::DnsMonitor => {
+            format!("{text} ({:.1} ms)", f64::from(rtt_us) / 1000.0)
+        }
+        Kind::Ok { rtt_us } => format!("{hop}{:.3} ms", f64::from(rtt_us) / 1000.0),
+        Kind::Lost if e.tool == Tool::Ping && !text.is_empty() => text.to_string(),
+        Kind::Lost => format!("{hop}lost"),
+        Kind::TooBig => "too big for the path MTU (Don't Fragment)".to_string(),
+        Kind::DnsFail | Kind::Text => text.to_string(),
+    }
+}
+
+fn row_ui(ui: &mut egui::Ui, store: &Store, e: &LogEvent) {
+    let station = &store.stations[usize::from(e.station)];
+    let time = local_time(e.at_ms)
+        .map(|t| crate::util::display_time(&t))
+        .unwrap_or_default();
+    let utc = chrono::DateTime::from_timestamp_millis(e.at_ms)
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string())
+        .unwrap_or_default();
+    let origin = station
+        .info
+        .utc_offset
+        .parse::<chrono::FixedOffset>()
+        .ok()
+        .and_then(|o| chrono::DateTime::from_timestamp_millis(e.at_ms).map(|t| t.with_timezone(&o)))
+        .map(|t| {
+            format!(
+                "{} at {}",
+                t.format("%Y-%m-%d %H:%M:%S%.3f %:z"),
+                station.info.id
+            )
+        })
+        .unwrap_or_default();
+    let approx = if e.approx_time {
+        "\napproximate: written without UTC offset"
+    } else {
+        ""
+    };
+    ui.monospace(time)
+        .on_hover_text(format!("{utc}\n{origin}{approx}"));
+    ui.label(&station.info.id);
+    ui.label(tool_label(e.tool));
+    ui.label(store.name(e.target));
+    let text = message(store, e);
+    let first_line = text.lines().next().unwrap_or("").to_string();
+    let color = if is_problem(e) {
+        theme::DANGER
+    } else {
+        theme::TEXT
+    };
+    let label = ui.colored_label(color, first_line.as_str());
+    if text.len() > first_line.len() {
+        label.on_hover_text(egui::RichText::new(text).monospace());
+    }
+}
+
+/// `YYYY-MM-DD HH:MM:SS` in this PC's time zone. Red when invalid.
+fn date_field(ui: &mut egui::Ui, text: &mut String, active: bool, hint: &str) -> Option<i64> {
+    let value = parse_local_datetime(text);
+    let color = if active && value.is_none() {
+        theme::DANGER
+    } else {
+        theme::TEXT
+    };
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .text_color(color)
+            .margin(theme::TEXT_EDIT_MARGIN)
+            .desired_width(150.0),
+    );
+    value
+}
+
+/// `HH:MM` or `HH:MM:SS` on the day of the last loaded event.
+fn time_field(ui: &mut egui::Ui, text: &mut String, active: bool, last_ms: i64) -> Option<i64> {
+    let value = parse_around(text, last_ms);
+    let color = if active && value.is_none() {
+        theme::DANGER
+    } else {
+        theme::TEXT
+    };
+    ui.add(
+        egui::TextEdit::singleline(text)
+            .hint_text("18:31")
+            .text_color(color)
+            .margin(theme::TEXT_EDIT_MARGIN)
+            .desired_width(70.0),
+    );
+    value
+}
+
+fn local_ms(naive: chrono::NaiveDateTime) -> Option<i64> {
+    use chrono::TimeZone;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|t| t.timestamp_millis())
+}
+
+fn parse_local_datetime(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    local_ms(naive)
+}
+
+fn parse_around(s: &str, last_ms: i64) -> Option<i64> {
+    let s = s.trim();
+    let time = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M"))
+        .ok()?;
+    local_ms(local_time(last_ms)?.date_naive().and_time(time))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn around_uses_the_day_of_the_last_event() {
+        let last = parse_local_datetime("2026-12-06 23:50:00").unwrap();
+        assert_eq!(
+            parse_around("18:31", last),
+            parse_local_datetime("2026-12-06 18:31:00")
+        );
+        assert_eq!(
+            parse_around("18:31:20", last),
+            parse_local_datetime("2026-12-06 18:31:20")
+        );
+        assert_eq!(parse_around("25:00", last), None);
+        assert_eq!(parse_local_datetime("2026-12-06"), None);
+    }
+}

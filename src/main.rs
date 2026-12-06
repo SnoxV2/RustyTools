@@ -4,7 +4,6 @@ use eframe::egui;
 
 mod app;
 mod arp;
-#[allow(dead_code)] // drawn by the Console tab (next commits)
 mod console;
 mod dns;
 mod home;

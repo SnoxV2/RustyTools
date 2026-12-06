@@ -2,9 +2,12 @@
 //! No UI here: `app/console_tab.rs` draws it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::logzip::StationInfo;
 
+#[allow(dead_code)] // shown by the Console tab (next commit)
 mod incidents;
 mod parse;
 
@@ -145,6 +148,60 @@ impl Store {
         );
         store
     }
+}
+
+/// What the loading thread sends back to the Console tab.
+pub enum LoadEvent {
+    Loaded(Box<Store>),
+    Imported(Result<Box<crate::logzip::ImportedZip>, String>),
+}
+
+/// A time range, in UTC milliseconds, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Period {
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+/// The last `span` of the logs: counted back from the last event, not from
+/// now, so that yesterday's zip still shows its last hour.
+pub fn preset(last_event_ms: i64, span: Duration) -> Period {
+    Period {
+        from_ms: last_event_ms - span.as_millis() as i64,
+        to_ms: last_event_ms,
+    }
+}
+
+pub fn around(at_ms: i64, margin: Duration) -> Period {
+    let m = margin.as_millis() as i64;
+    Period {
+        from_ms: at_ms - m,
+        to_ms: at_ms + m,
+    }
+}
+
+/// This PC's logs plus every imported zip, in one store. An imported
+/// station whose name is taken gets " (2)", " (3)"...
+pub fn build(
+    log_dir: &str,
+    local: StationInfo,
+    imports: &[Arc<crate::logzip::ImportedZip>],
+) -> Store {
+    let mut store = Store::load_local(log_dir, local);
+    for zip in imports {
+        let mut info = zip.station.clone();
+        let taken = |id: &str| store.stations.iter().any(|s| s.info.id == id);
+        if taken(&info.id) {
+            let base = info.id.clone();
+            info.id = (2..)
+                .map(|n| format!("{base} ({n})"))
+                .find(|id| !taken(id))
+                .unwrap_or(base);
+        }
+        let files = zip.files.iter().cloned();
+        store.add_files(Station { info, local: false }, files);
+    }
+    store
 }
 
 #[cfg(test)]
@@ -336,6 +393,47 @@ mod tests {
                 started.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn presets_count_back_from_the_last_event() {
+        assert_eq!(
+            preset(10_000_000, Duration::from_secs(3600)),
+            Period {
+                from_ms: 10_000_000 - 3_600_000,
+                to_ms: 10_000_000
+            }
+        );
+    }
+
+    #[test]
+    fn around_is_symmetric() {
+        assert_eq!(
+            around(1_000_000, Duration::from_secs(300)),
+            Period {
+                from_ms: 700_000,
+                to_ms: 1_300_000
+            }
+        );
+    }
+
+    #[test]
+    fn imported_stations_with_a_taken_name_get_a_number() {
+        let zip = |id: &str| {
+            std::sync::Arc::new(crate::logzip::ImportedZip {
+                station: station(id, "+01:00", false).info,
+                files: vec![],
+                digest: [0; 32],
+            })
+        };
+        let store = build(
+            "Z:/no/such/dir",
+            station("Salon", "+01:00", true).info,
+            &[zip("Salon"), zip("Bureau"), zip("Salon")],
+        );
+        let ids: Vec<&str> = store.stations.iter().map(|s| s.info.id.as_str()).collect();
+        assert_eq!(ids, ["Salon", "Salon (2)", "Bureau", "Salon (3)"]);
+        assert!(store.stations[0].local && !store.stations[1].local);
     }
 
     #[test]

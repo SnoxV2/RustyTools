@@ -16,6 +16,7 @@ use crate::settings::AppConfig;
 use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
+mod console_tab;
 mod dns_tab;
 mod home_tab;
 mod mtu_tab;
@@ -28,6 +29,7 @@ mod speedtest_tab;
 mod trace_tab;
 
 use arp_tab::ArpTab;
+use console_tab::ConsoleTab;
 use dns_tab::DnsTab;
 use home_tab::HomeTab;
 use mtu_tab::MtuTab;
@@ -53,10 +55,14 @@ pub enum Event {
     PublicIp(crate::publicip::PublicIpReport),
     Home(crate::home::HomeReport),
     Update(crate::update::UpdateEvent),
+    Console(crate::console::LoadEvent),
 }
 
 /// How long the settings must stay unchanged before they are written.
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Room kept at the bottom of the rail for Settings and the version.
+const NAV_BOTTOM_HEIGHT: f32 = 60.0;
 
 /// One navigation entry: page, icon, label.
 type NavItem = (Tab, &'static str, &'static str);
@@ -73,6 +79,7 @@ enum Tab {
     Packet,
     NetConfig,
     PublicIp,
+    Console,
     Settings,
 }
 
@@ -418,6 +425,7 @@ pub struct RustyToolsApp {
     packet: PacketTab,
     net: NetTab,
     public_ip: PublicIpTab,
+    console: ConsoleTab,
     settings: SettingsTab,
     /// Logo texture, built once from the rendered RGBA buffer.
     logo_tex: egui::TextureHandle,
@@ -458,6 +466,7 @@ impl RustyToolsApp {
             packet: PacketTab::default(),
             net: NetTab::default(),
             public_ip: PublicIpTab::default(),
+            console: ConsoleTab::default(),
             settings: SettingsTab::default(),
             logo_tex,
         }
@@ -477,6 +486,7 @@ impl RustyToolsApp {
                 Event::PublicIp(report) => self.public_ip.on_report(report),
                 Event::Home(report) => self.home.on_report(report),
                 Event::Update(ev) => self.settings.on_update(ev),
+                Event::Console(ev) => self.console.on_event(ev, &self.shared),
             }
         }
     }
@@ -493,6 +503,7 @@ impl RustyToolsApp {
             || self.net.is_busy()
             || self.public_ip.is_busy()
             || self.home.is_busy()
+            || self.console.is_busy()
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -536,6 +547,7 @@ impl RustyToolsApp {
                     (Tab::Dns, "🌐", "DNS"),
                     (Tab::PublicIp, "🌍", "Public IP"),
                     (Tab::Packet, "📨", "Packet sender"),
+                    (Tab::Console, "📋", "Console"),
                 ],
             ),
             (
@@ -546,15 +558,21 @@ impl RustyToolsApp {
                 ],
             ),
         ];
-        for (title, items) in groups {
-            nav_section(ui, title);
-            for &(tab, icon, label) in items {
-                if nav_item(ui, self.tab == tab, icon, label) {
-                    self.tab = tab;
+        // Scrolls in a short window instead of running under Settings.
+        egui::ScrollArea::vertical()
+            .id_salt("nav_groups")
+            .max_height((ui.available_height() - NAV_BOTTOM_HEIGHT).max(0.0))
+            .show(ui, |ui| {
+                for (title, items) in groups {
+                    nav_section(ui, title);
+                    for &(tab, icon, label) in items {
+                        if nav_item(ui, self.tab == tab, icon, label) {
+                            self.tab = tab;
+                        }
+                    }
+                    ui.add_space(14.0);
                 }
-            }
-            ui.add_space(14.0);
-        }
+            });
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(2.0);
@@ -631,6 +649,7 @@ impl eframe::App for RustyToolsApp {
             Tab::Packet => self.packet.ui(ctx, shared),
             Tab::NetConfig => self.net.ui(ctx, shared),
             Tab::PublicIp => self.public_ip.ui(ctx, shared),
+            Tab::Console => self.console.ui(ctx, shared),
             Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
         if let Some(due_in) = self.shared.save_config(false) {

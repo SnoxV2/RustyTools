@@ -10,7 +10,6 @@ use crate::util;
 
 const STATION_FILE: &str = "station.json";
 /// Imported zips come from another PC: never inflate more than this.
-#[allow(dead_code)] // read by the Console tab (next commits)
 const MAX_UNZIPPED: u64 = 2 << 30;
 
 /// Who wrote the logs of a zip. Old logs have no UTC offset in their
@@ -77,7 +76,6 @@ pub fn export_zip(log_dir: &str, dest: &Path, station: &StationInfo) -> Result<u
 
 /// A zip exported by RustyTools, read in memory.
 #[derive(Debug)]
-#[allow(dead_code)] // read by the Console tab (next commits)
 pub struct ImportedZip {
     pub station: StationInfo,
     /// (subfolder, file name, content)
@@ -86,14 +84,12 @@ pub struct ImportedZip {
     pub digest: [u8; 32],
 }
 
-#[allow(dead_code)] // read by the Console tab (next commits)
 pub fn read_zip(path: &Path) -> Result<ImportedZip, String> {
     read_zip_capped(path, MAX_UNZIPPED)
 }
 
 /// Reads only `station.json` and `<known subfolder>/<our log name>`
 /// entries; everything else is skipped. Nothing is written to disk.
-#[allow(dead_code)] // read by the Console tab (next commits)
 fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
     let too_large = || {
         format!(
