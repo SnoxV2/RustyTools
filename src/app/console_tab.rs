@@ -294,50 +294,91 @@ impl ConsoleTab {
     }
 
     fn stations_ui(&mut self, ui: &mut egui::Ui, store: &Store, shared: &mut Shared) {
+        const APPROX_HELP: &str = "Some logs of this station were written before RustyTools noted the UTC offset: they are read in the station's time zone, and the hour repeated at the DST change is ambiguous.";
         let mut include_changed = false;
-        ui.horizontal_wrapped(|ui| {
+        let me = shared.config.station_name();
+        let local = store.stations.iter().position(|s| s.local);
+        let imported: Vec<usize> = (0..store.stations.len())
+            .filter(|i| Some(*i) != local)
+            .collect();
+        // What the closed list says: the names when few, else a count.
+        let mut shown: Vec<String> = Vec::new();
+        if shared.config.console_include_local {
+            shown.push(format!("{me} (this PC)"));
+        }
+        shown.extend(
+            imported
+                .iter()
+                .filter(|i| self.visible[**i])
+                .map(|i| store.stations[*i].info.id.clone()),
+        );
+        let total = imported.len() + 1;
+        let summary = match shown.len() {
+            0 => "None".to_string(),
+            1 | 2 => shown.join(", "),
+            n => format!("{n} of {total} stations"),
+        };
+        let approx_shown = (0..store.stations.len())
+            .any(|i| self.approx[i] && (Some(i) == local || self.visible[i]));
+        ui.horizontal(|ui| {
             ui.label("Stations:");
-            // This PC is loaded only when asked: it is often just the desk
-            // where clients' logs are analysed.
-            let me = shared.config.station_name();
-            include_changed = ui
-                .checkbox(&mut shared.config.console_include_local, format!("{me} (this PC)"))
-                .on_hover_text("Include this computer's own logs. Leave it off when this PC is not part of the test.")
-                .changed();
-            if let Some(i) = store.stations.iter().position(|s| s.local) {
-                if self.approx[i] {
-                    ui.colored_label(theme::WARN, "⚠ approximate time");
-                }
-            }
-            ui.add_space(8.0);
-            for (i, station) in store.stations.iter().enumerate() {
-                if station.local {
-                    continue;
-                }
-                ui.checkbox(&mut self.visible[i], station.info.id.clone())
-                    .on_hover_text(format!(
-                        "{} · {} · RustyTools {} · UTC{}",
-                        station.info.hostname,
-                        station.info.os,
-                        station.info.version,
-                        station.info.utc_offset
-                    ));
-                if self.approx[i] {
-                    ui.colored_label(theme::WARN, "⚠ approximate time")
-                        .on_hover_text(
-                            "Some logs of this station were written before RustyTools noted the \
-                         UTC offset: they are read in the station's time zone, and the hour \
-                         repeated at the DST change is ambiguous.",
-                        );
-                }
-                if ui
-                    .small_button("✖")
-                        .on_hover_text("Remove this PC and its imported logs")
-                        .clicked()
-                {
-                    self.remove_confirm = Some(i);
-                }
-                ui.add_space(8.0);
+            egui::ComboBox::from_id_salt("console_stations")
+                .selected_text(summary)
+                .width(260.0)
+                .height(420.0)
+                // Stays open while ticking several stations.
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show_ui(ui, |ui| {
+                    // This PC is loaded only when asked: it is often just the
+                    // desk where clients' logs are analysed.
+                    ui.horizontal(|ui| {
+                        include_changed = ui
+                            .checkbox(&mut shared.config.console_include_local, format!("{me} (this PC)"))
+                            .on_hover_text(
+                                "Include this computer's own logs. Leave it off when this PC is not part of the test.",
+                            )
+                            .changed();
+                        if local.is_some_and(|i| self.approx[i]) {
+                            ui.colored_label(theme::WARN, "⚠").on_hover_text(APPROX_HELP);
+                        }
+                    });
+                    ui.separator();
+                    if imported.is_empty() {
+                        ui.weak("No imported PC yet: Import zip.");
+                        return;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("All").clicked() {
+                            imported.iter().for_each(|i| self.visible[*i] = true);
+                        }
+                        if ui.small_button("None").clicked() {
+                            imported.iter().for_each(|i| self.visible[*i] = false);
+                        }
+                    });
+                    for &i in &imported {
+                        let station = &store.stations[i];
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.visible[i], station.info.id.clone()).on_hover_text(format!(
+                                "{} · {} · RustyTools {} · UTC{}",
+                                station.info.hostname, station.info.os, station.info.version, station.info.utc_offset
+                            ));
+                            if self.approx[i] {
+                                ui.colored_label(theme::WARN, "⚠").on_hover_text(APPROX_HELP);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button("✖")
+                                    .on_hover_text("Remove this PC and its imported logs")
+                                    .clicked()
+                                {
+                                    self.remove_confirm = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+            if approx_shown {
+                ui.colored_label(theme::WARN, "⚠ approximate time").on_hover_text(APPROX_HELP);
             }
         });
         if include_changed {
