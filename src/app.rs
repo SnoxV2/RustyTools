@@ -713,6 +713,26 @@ fn run_button(ui: &mut egui::Ui, running: bool, start_label: &str) -> bool {
     ui.add_sized([ui.available_width(), 34.0], button).clicked()
 }
 
+/// Asks where to save, then zips every log (Settings and Console). Returns
+/// the message to show, None when the dialog was cancelled.
+fn export_logs(config: &AppConfig) -> Option<String> {
+    let station = crate::logzip::StationInfo::this_pc(config);
+    let dest = rfd::FileDialog::new()
+        .set_title("Export logs")
+        .set_file_name(crate::logzip::default_file_name(
+            &station,
+            chrono::Utc::now(),
+        ))
+        .add_filter("Zip", &["zip"])
+        .save_file()?;
+    Some(
+        match crate::logzip::export_zip(&config.log_dir, &dest, &station) {
+            Ok(n) => format!("{n} log files exported to {}", dest.display()),
+            Err(e) => e,
+        },
+    )
+}
+
 /// Small caps title of a group of navigation entries.
 fn nav_section(ui: &mut egui::Ui, title: &str) {
     ui.horizontal(|ui| {

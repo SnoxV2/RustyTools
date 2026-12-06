@@ -1,0 +1,291 @@
+//! Log export to a zip, and reading such a zip back in the Console.
+
+use std::io::{Read as _, Write as _};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::settings::AppConfig;
+use crate::util;
+
+const STATION_FILE: &str = "station.json";
+/// Imported zips come from another PC: never inflate more than this.
+#[allow(dead_code)] // read by the Console tab (next commits)
+const MAX_UNZIPPED: u64 = 2 << 30;
+
+/// Who wrote the logs of a zip. Old logs have no UTC offset in their
+/// timestamps: `utc_offset` is how the Console reads them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StationInfo {
+    pub id: String,
+    pub hostname: String,
+    pub os: String,
+    /// "+01:00" at export time.
+    pub utc_offset: String,
+    pub version: String,
+    /// RFC 3339, UTC.
+    pub exported_utc: String,
+}
+
+impl StationInfo {
+    pub fn this_pc(cfg: &AppConfig) -> StationInfo {
+        StationInfo {
+            id: cfg.station_name(),
+            hostname: gethostname::gethostname().to_string_lossy().into_owned(),
+            os: std::env::consts::OS.to_string(),
+            utc_offset: chrono::Local::now().format("%:z").to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            exported_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        }
+    }
+}
+
+/// `rustytools-logs-Salon-20261206T1530Z.zip`
+pub fn default_file_name(station: &StationInfo, now: chrono::DateTime<chrono::Utc>) -> String {
+    format!(
+        "rustytools-logs-{}-{}.zip",
+        util::sanitize_filename(&station.id),
+        now.format("%Y%m%dT%H%MZ")
+    )
+}
+
+/// Writes every log file RustyTools wrote under `log_dir` to `dest`, at
+/// `<subfolder>/<file name>`, plus `station.json`. Returns the number of
+/// log files.
+pub fn export_zip(log_dir: &str, dest: &Path, station: &StationInfo) -> Result<usize, String> {
+    let files = util::log_files(log_dir);
+    let out = std::fs::File::create(dest)
+        .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+    let mut zip = zip::ZipWriter::new(out);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let err = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", dest.display());
+    let json = serde_json::to_vec_pretty(station).map_err(|e| err(&e))?;
+    zip.start_file(STATION_FILE, options).map_err(|e| err(&e))?;
+    zip.write_all(&json).map_err(|e| err(&e))?;
+    for (sub, path) in &files {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let content =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        zip.start_file(format!("{sub}/{name}"), options)
+            .map_err(|e| err(&e))?;
+        zip.write_all(&content).map_err(|e| err(&e))?;
+    }
+    zip.finish().map_err(|e| err(&e))?;
+    Ok(files.len())
+}
+
+/// A zip exported by RustyTools, read in memory.
+#[derive(Debug)]
+#[allow(dead_code)] // read by the Console tab (next commits)
+pub struct ImportedZip {
+    pub station: StationInfo,
+    /// (subfolder, file name, content)
+    pub files: Vec<(String, String, String)>,
+    /// SHA-256 of the zip: the same zip is not loaded twice.
+    pub digest: [u8; 32],
+}
+
+#[allow(dead_code)] // read by the Console tab (next commits)
+pub fn read_zip(path: &Path) -> Result<ImportedZip, String> {
+    read_zip_capped(path, MAX_UNZIPPED)
+}
+
+/// Reads only `station.json` and `<known subfolder>/<our log name>`
+/// entries; everything else is skipped. Nothing is written to disk.
+#[allow(dead_code)] // read by the Console tab (next commits)
+fn read_zip_capped(path: &Path, cap: u64) -> Result<ImportedZip, String> {
+    let too_large = || {
+        format!(
+            "{} is too large (over {} MB unzipped)",
+            path.display(),
+            cap >> 20
+        )
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(too_large());
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref());
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("{} is not a valid zip: {e}", path.display()))?;
+    let mut left = cap;
+    let mut station = None;
+    let mut files = Vec::new();
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("{} is damaged: {e}", path.display()))?;
+        // A name that is not UTF-8 is none of ours.
+        let Ok(name) = entry.name().map(|n| n.to_string()) else {
+            continue;
+        };
+        let wanted = match name.split('/').collect::<Vec<_>>()[..] {
+            [STATION_FILE] => Some(None),
+            [sub, file] if util::is_our_log(sub, file) => {
+                Some(Some((sub.to_string(), file.to_string())))
+            }
+            _ => None,
+        };
+        let Some(log) = wanted else { continue };
+        // Counts what really inflates: declared sizes can lie.
+        let mut content = Vec::new();
+        (&mut entry)
+            .take(left + 1)
+            .read_to_end(&mut content)
+            .map_err(|e| format!("{} is damaged: {e}", path.display()))?;
+        if content.len() as u64 > left {
+            return Err(too_large());
+        }
+        left -= content.len() as u64;
+        match log {
+            None => station = Some(content),
+            Some((sub, file)) => {
+                files.push((sub, file, String::from_utf8_lossy(&content).into_owned()))
+            }
+        }
+    }
+    let station = station
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .ok_or_else(|| {
+            format!(
+                "{} is not a RustyTools export (no station.json)",
+                path.display()
+            )
+        })?;
+    Ok(ImportedZip {
+        station,
+        files,
+        digest,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use std::path::PathBuf;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rt_logzip_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn station() -> StationInfo {
+        StationInfo {
+            id: "Salon".into(),
+            hostname: "PC-SALON".into(),
+            os: "windows".into(),
+            utc_offset: "+01:00".into(),
+            version: "1.6.0".into(),
+            exported_utc: "2026-12-06T15:30:00Z".into(),
+        }
+    }
+
+    /// A zip holding `entries` (name, content).
+    fn zip_of(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, content) in entries {
+            w.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(content).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    fn export_then_import_round_trips() {
+        let dir = temp("roundtrip");
+        let logs = dir.join("logs");
+        for (sub, name, content) in [
+            ("ping", "ping_x.csv", "timestamp;target\n"),
+            ("dns", "dnsmon_y.csv", "timestamp;server\n"),
+            ("ping", "notes.txt", "not ours"),
+        ] {
+            std::fs::create_dir_all(logs.join(sub)).unwrap();
+            std::fs::write(logs.join(sub).join(name), content).unwrap();
+        }
+        let zip_path = dir.join("out.zip");
+        let n = export_zip(logs.to_str().unwrap(), &zip_path, &station()).unwrap();
+        assert_eq!(n, 2);
+        let back = read_zip(&zip_path).unwrap();
+        assert_eq!(back.station.id, "Salon");
+        assert_eq!(back.files.len(), 2, "notes.txt is not exported");
+        assert!(back
+            .files
+            .iter()
+            .any(|(s, n, c)| s == "ping" && n == "ping_x.csv" && c.starts_with("timestamp;")));
+        assert_eq!(read_zip(&zip_path).unwrap().digest, back.digest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_or_broken_zips_are_refused() {
+        let dir = temp("refused");
+        let no_station = dir.join("a.zip");
+        zip_of(&no_station, &[("ping/ping_x.csv", b"x")]);
+        assert!(read_zip(&no_station)
+            .unwrap_err()
+            .contains("not a RustyTools export"));
+
+        let garbage = dir.join("b.zip");
+        std::fs::write(&garbage, b"this is not a zip").unwrap();
+        assert!(read_zip(&garbage).is_err());
+
+        let big = dir.join("c.zip");
+        let json = serde_json::to_vec(&station()).unwrap();
+        zip_of(
+            &big,
+            &[
+                ("station.json", &json),
+                ("ping/ping_x.csv", &vec![b'0'; 2 << 20]),
+            ],
+        );
+        assert!(read_zip_capped(&big, 1 << 20)
+            .unwrap_err()
+            .contains("too large"));
+        assert!(read_zip_capped(&big, 4 << 20).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_outside_our_log_names_are_ignored() {
+        let dir = temp("ignored");
+        let path = dir.join("d.zip");
+        let json = serde_json::to_vec(&station()).unwrap();
+        zip_of(
+            &path,
+            &[
+                ("station.json", &json),
+                ("../ping/ping_x.csv", b"x"),
+                ("ping/sub/ping_x.csv", b"x"),
+                ("evil/ping_x.csv", b"x"),
+                ("ping/ping_ok.csv", b"ok"),
+            ],
+        );
+        let back = read_zip(&path).unwrap();
+        assert_eq!(
+            back.files,
+            vec![("ping".into(), "ping_ok.csv".into(), "ok".into())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_name_is_safe_and_utc() {
+        let t = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 6, 15, 30, 0)
+            .unwrap();
+        let s = StationInfo {
+            id: "PC/Salon".into(),
+            ..station()
+        };
+        assert_eq!(
+            default_file_name(&s, t),
+            "rustytools-logs-PC_Salon-20261206T1530Z.zip"
+        );
+    }
+}

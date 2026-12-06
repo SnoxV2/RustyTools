@@ -26,6 +26,8 @@ socket2 = { version = "0.5", features = ["all"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Already built for rustls: SHA-256 of the update downloads.
 ring = "0.17"
+# Log export and import (Console): deflate only, in pure Rust.
+zip = { version = "~9.7", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 eframe = "0.31"

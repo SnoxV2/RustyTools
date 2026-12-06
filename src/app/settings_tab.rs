@@ -241,6 +241,11 @@ impl SettingsTab {
                 let _ = std::fs::create_dir_all(path);
                 util::open_in_file_manager(path);
             }
+            if ui.button("📦 Export logs (zip)").clicked() {
+                if let Some(message) = super::export_logs(&shared.config) {
+                    self.message = Some(message);
+                }
+            }
         });
         ui.weak(
             "Subfolders are created automatically inside the log folder. \

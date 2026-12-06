@@ -9,6 +9,7 @@ mod home;
 #[cfg(unix)]
 mod icmp;
 mod logo;
+mod logzip;
 mod mtu;
 mod netconfig;
 mod packet;

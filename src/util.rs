@@ -156,6 +156,28 @@ pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
     Ok(deleted)
 }
 
+/// Every log file we wrote under `base`, with its subfolder.
+pub(crate) fn log_files(base: &str) -> Vec<(&'static str, PathBuf)> {
+    let dir = PathBuf::from(if base.trim().is_empty() {
+        "logs"
+    } else {
+        base.trim()
+    });
+    let mut files = Vec::new();
+    for (sub, _) in LOG_FILES {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_our_log(sub, &entry.file_name().to_string_lossy()) {
+                files.push((sub, path));
+            }
+        }
+    }
+    files
+}
+
 /// The log files each feature writes: (subfolder, file name prefixes).
 const LOG_FILES: [(&str, &[&str]); 8] = [
     ("ping", &["ping_"]),
@@ -170,7 +192,7 @@ const LOG_FILES: [(&str, &[&str]); 8] = [
 
 /// Whether `name` is a log file we write in the `sub` log subfolder. The log
 /// folder is user-chosen, so nothing else may ever be deleted from it.
-fn is_our_log(sub: &str, name: &str) -> bool {
+pub(crate) fn is_our_log(sub: &str, name: &str) -> bool {
     let prefix_ok = LOG_FILES
         .iter()
         .filter(|(s, _)| *s == sub)
