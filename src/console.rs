@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::logzip::StationInfo;
 
+mod incidents;
 mod parse;
 
 pub use parse::Fallback;
