@@ -1,6 +1,10 @@
 """Sends files to VirusTotal and reports what its antivirus engines, sandboxes
 and community say: `VT_API_KEY=... python3 virustotal.py FILE...`
 
+With VT_SEND_ONLY=1 it stops once VirusTotal has accepted the files: they
+are known and go through its antivirus engines and sandboxes, without waiting
+for the results (a release does this; the report can be asked for later).
+
 Writes a summary to the GitHub job page and the raw answers to vt-reports/.
 A detection is a warning, not a failure: one engine out of 70 flagging an
 unsigned program is usually a false positive, for a human to judge.
@@ -23,6 +27,7 @@ PAUSE = float(os.environ.get("VT_PAUSE", "16"))
 # Sandboxes run the program after the antivirus scan, and take longer.
 SANDBOX_WAIT = float(os.environ.get("VT_SANDBOX_WAIT", "900"))
 ANALYSIS_TIMEOUT = 1800
+SEND_ONLY = os.environ.get("VT_SEND_ONLY") == "1"
 REPORTS = Path("vt-reports")
 
 
@@ -163,6 +168,14 @@ def main(paths):
     for path, digest in files:
         analyses.append(upload(path))
         print(f"sent {path.name} {digest}", flush=True)
+    if SEND_ONLY:
+        links = [f"- {path.name}: <https://www.virustotal.com/gui/file/{digest}>" for path, digest in files]
+        summary = "\n".join(["## Sent to VirusTotal", "", *links, ""])
+        print(summary)
+        if "GITHUB_STEP_SUMMARY" in os.environ:
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                f.write(summary)
+        return
 
     sections = []
     for (path, digest), analysis in zip(files, analyses):
