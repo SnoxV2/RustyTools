@@ -17,7 +17,7 @@ egui) for **Windows, macOS and Linux**.
 | 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. Monitoring mode repeats the queries and logs every answer. |
 | 🌍 **Public IP** | The IPv4 and IPv6 the Internet sees (ipify), or any address: reverse DNS, operator and prefix (RIPEstat), network, registration country and abuse contact (RDAP), NAT or not. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
-| 📋 **Console** | Every log on one timeline, with the logs of other PCs imported from their export zip. Incidents ranked by what they hit (every target on several PCs, one PC, one target…) with the likely source in a few words (click one for the full explanation), and the raw lines of any period ("around 18:31 ± 5 min"). |
+| 📋 **Console** | The logs of this PC and of other PCs (imported from their export zip) on one timeline: a row per station and target, losses in red, DNS failures in blue. Incidents are numbered bands, each with the likely source in a few words and a full explanation (several PCs at once, one PC, one target, past a given traceroute hop, DNS…). Drag across the timeline to zoom in. The **Raw logs** tab shows the lines of any period, or of the 30 s around an incident. |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
 | 🖧 **Network config** | Interfaces, DNS, gateways and routing table, exportable as a report. |
 
@@ -28,6 +28,18 @@ interface or source IP (**Advanced** section).
   <img src="docs/screenshots/mtu.png" alt="MTU test result" width="49%">
   <img src="docs/screenshots/dns.png" alt="DNS comparison" width="49%">
 </p>
+
+### Console
+
+Three PCs' logs in one place. Here two workstations lose every target at once while the server still reaches them, so the fault is on equipment the two share:
+
+![Console timeline with an incident explained](docs/screenshots/console.png)
+
+The raw lines around that incident, from every station:
+
+![Console raw logs around an incident](docs/screenshots/console-logs.png)
+
+These screenshots use the demo logs in [testdata/console](testdata/console), which you can import to try the Console.
 
 ## Download
 
