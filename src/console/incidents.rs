@@ -569,6 +569,72 @@ fn origin_hop(
     (Some(origin) < destination).then(|| (target, origin, hop_ip.get(&origin).copied()))
 }
 
+/// One row of the Console timeline: a target (or DNS server) as one station
+/// saw it.
+#[derive(Clone, Debug)]
+pub struct Lane {
+    pub station: u16,
+    pub target: u32,
+    pub dns: bool,
+    /// Stretches lost (failed, for DNS): from the first bad sample to the
+    /// next good one, or to the last bad one when none came back.
+    pub down: Vec<(i64, i64)>,
+    /// At least one good answer in the period.
+    pub answered: bool,
+}
+
+/// The rows of `[from_ms, to_ms]`, by station then target name.
+pub fn lanes(store: &Store, visible: &[bool], from_ms: i64, to_ms: i64) -> Vec<Lane> {
+    // The bool: a bad stretch is still open.
+    let mut map: HashMap<(u16, bool, u32), (Lane, bool)> = HashMap::new();
+    let first = store.events.partition_point(|e| e.at_ms < from_ms);
+    for e in store.events[first..]
+        .iter()
+        .take_while(|e| e.at_ms <= to_ms)
+    {
+        let dns = e.tool == Tool::DnsMonitor;
+        if !visible
+            .get(usize::from(e.station))
+            .copied()
+            .unwrap_or(false)
+            || !(dns || is_target_sample(e))
+        {
+            continue;
+        }
+        let bad = match e.kind {
+            Kind::Lost | Kind::DnsFail => true,
+            Kind::Ok { .. } => false,
+            Kind::TooBig | Kind::Text => continue,
+        };
+        let (lane, open) = map.entry((e.station, dns, e.target)).or_insert_with(|| {
+            let lane = Lane {
+                station: e.station,
+                target: e.target,
+                dns,
+                down: Vec::new(),
+                answered: false,
+            };
+            (lane, false)
+        });
+        match (bad, *open) {
+            (true, false) => lane.down.push((e.at_ms, e.at_ms)),
+            (true, true) | (false, true) => {
+                if let Some(last) = lane.down.last_mut() {
+                    last.1 = e.at_ms;
+                }
+            }
+            (false, false) => {}
+        }
+        *open = bad;
+        lane.answered |= !bad;
+    }
+    let mut out: Vec<Lane> = map.into_values().map(|(lane, _)| lane).collect();
+    out.sort_by(|a, b| {
+        (a.station, a.dns, store.name(a.target)).cmp(&(b.station, b.dns, store.name(b.target)))
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +849,36 @@ mod tests {
             (Problem::Latency, 1)
         );
         assert!(found[1].explanation.contains("latency spike"), "{found:#?}");
+    }
+
+    #[test]
+    fn lanes_show_each_outage_until_the_target_answers_again() {
+        let mut store = Store::default();
+        store.add_files(
+            station("A"),
+            [
+                ping("1.1.1.1", 0, lost_at(&[30, 31, 32])),
+                ping("10.9.9.9", 0, |_| None),
+            ]
+            .into_iter(),
+        );
+        let base = store.events[0].at_ms;
+        let found = lanes(&store, &[true], ALL.0, ALL.1);
+        let rows: Vec<_> = found
+            .iter()
+            .map(|l| {
+                let down = l.down.iter().map(|(a, b)| (a - base, b - base)).collect();
+                (store.name(l.target), down, l.answered)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("1.1.1.1", vec![(30_000, 33_000)], true),
+                ("10.9.9.9", vec![(0, 119_000)], false),
+            ]
+        );
+        assert!(lanes(&store, &[false], ALL.0, ALL.1).is_empty());
     }
 
     #[test]

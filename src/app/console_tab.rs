@@ -1,5 +1,6 @@
 //! Console page: this PC's logs and zips imported from other PCs, on one
-//! timeline. Incidents first, then every raw line.
+//! timeline. A chart of each station's targets with the incidents across
+//! them, and every raw line in a tab of its own.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +10,8 @@ use eframe::egui;
 use super::{error_label, Shared};
 use crate::app::Event;
 use crate::console::{
-    self, Incident, Kind, LoadEvent, LogEvent, Period, Problem, Scope, Store, Thresholds, Tool,
+    self, Incident, Kind, Lane, LoadEvent, LogEvent, Period, Problem, Scope, Store, Thresholds,
+    Tool,
 };
 use crate::logzip::{ImportedZip, StationInfo};
 use crate::theme;
@@ -30,8 +32,18 @@ enum Choice {
     Around,
 }
 
-/// Incidents listed; the rest (least severe) are counted.
-const MAX_INCIDENT_ROWS: usize = 200;
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Timeline,
+    Logs,
+}
+
+/// Raw logs shown around an incident: this much before and after it.
+const AROUND_INCIDENT_MS: i64 = 30_000;
+/// DNS monitoring failures on the chart.
+const DNS_FAIL: egui::Color32 = egui::Color32::from_rgb(0x6A, 0xA7, 0xFF);
+/// A target answering, on the chart.
+const ANSWERING: egui::Color32 = egui::Color32::from_rgb(0x2F, 0x3B, 0x34);
 /// What the incidents were computed from.
 #[derive(Clone, PartialEq)]
 struct ViewKey {
@@ -49,6 +61,7 @@ struct FilterKey {
     tool: Option<Tool>,
     target: String,
     problems_only: bool,
+    window: Option<(i64, i64)>,
 }
 
 pub(super) struct ConsoleTab {
@@ -71,12 +84,22 @@ pub(super) struct ConsoleTab {
     tool: Option<Tool>,
     target: String,
     problems_only: bool,
-    /// Indices in `store.events` of the timeline rows.
+    view: View,
+    /// Raw logs limited to this window around an incident (from, to, which).
+    around: Option<(i64, i64, String)>,
+    /// Where a drag on the chart started (x), to zoom on what it spans.
+    drag_from: Option<f32>,
+    /// Indices in `store.events` of the raw log rows.
     rows: Vec<u32>,
     rows_key: Option<FilterKey>,
+    /// By start time: the chart numbers them in this order.
     incidents: Vec<Incident>,
-    /// Incident whose explanation is shown. A copy: clicking it changes the
-    /// period, and the list is computed again.
+    /// Hosts that never answered: no band (it would cover the whole
+    /// period), their rows are grey and open them.
+    silent: Vec<Incident>,
+    lanes: Vec<Lane>,
+    /// Incident whose explanation is shown. A copy, found again in the list
+    /// computed after the period changes.
     selected: Option<Incident>,
     view_key: Option<ViewKey>,
     /// Scroll the timeline to this time on the next frame (incident clicked).
@@ -103,9 +126,14 @@ impl Default for ConsoleTab {
             tool: None,
             target: String::new(),
             problems_only: false,
+            view: View::Timeline,
+            around: None,
+            drag_from: None,
             rows: Vec::new(),
             rows_key: None,
             incidents: Vec::new(),
+            silent: Vec::new(),
+            lanes: Vec::new(),
             selected: None,
             view_key: None,
             scroll_to: None,
@@ -217,9 +245,14 @@ impl ConsoleTab {
                 if !ui.input(|i| i.pointer.any_down()) || self.view_key.is_none() {
                     self.refresh_view(&store, period);
                 }
-                self.incidents_ui(ui, &store);
-                ui.separator();
-                self.timeline_ui(ui, &store, period);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.view, View::Timeline, "Timeline");
+                    ui.selectable_value(&mut self.view, View::Logs, "Raw logs");
+                });
+                match self.view {
+                    View::Timeline => self.chart_ui(ui, &store, period),
+                    View::Logs => self.logs_ui(ui, &store, period),
+                }
             });
     }
 
@@ -483,141 +516,359 @@ impl ConsoleTab {
         if self.view_key.as_ref() == Some(&key) {
             return;
         }
-        self.incidents = console::incidents(store, &self.visible, period.from_ms, period.to_ms, &t);
+        let mut all = console::incidents(store, &self.visible, period.from_ms, period.to_ms, &t);
+        all.sort_by_key(|i| i.start_ms);
+        let lanes = console::lanes(store, &self.visible, period.from_ms, period.to_ms);
+        (self.silent, self.incidents) = all.into_iter().partition(|inc| {
+            let mut touched = lanes.iter().filter(|l| touches(inc, l)).peekable();
+            touched.peek().is_some() && touched.all(|l| !l.answered)
+        });
+        // An incident ends on its last bad sample, a lost stretch on the next
+        // good one: widen the band so it covers the red it is about.
+        for inc in &mut self.incidents {
+            let (start, end) = (inc.start_ms, inc.end_ms);
+            let stretches: Vec<(i64, i64)> = lanes
+                .iter()
+                .filter(|l| l.answered && touches(inc, l))
+                .flat_map(|l| l.down.iter().copied())
+                .filter(|(a, b)| *b >= start && *a <= end)
+                .collect();
+            for (a, b) in stretches {
+                inc.start_ms = inc.start_ms.min(a);
+                inc.end_ms = inc.end_ms.max(b);
+            }
+        }
+        self.lanes = lanes;
+        // An incident outside the new period would stay open, unnumbered.
+        self.selected = self.selected.take().filter(|s| {
+            self.incidents
+                .iter()
+                .chain(&self.silent)
+                .any(|i| same_incident(s, i))
+        });
         self.view_key = Some(key);
     }
 
-    fn incidents_ui(&mut self, ui: &mut egui::Ui, store: &Store) {
-        ui.strong(format!("Incidents ({})", self.incidents.len()));
-        if self.incidents.is_empty() {
-            ui.weak("No incident in this period.");
+    /// Each station's targets over the period, the incidents across them,
+    /// and the selected one explained underneath.
+    fn chart_ui(&mut self, ui: &mut egui::Ui, store: &Store, period: Period) {
+        const LABEL_W: f32 = 170.0;
+        // Two rows of incident numbers, so that close ones both show.
+        const HEAD_H: f32 = 48.0;
+        const STATION_H: f32 = 24.0;
+        const ROW_H: f32 = 18.0;
+        const AXIS_H: f32 = 22.0;
+        const DRAWER_H: f32 = 160.0;
+        if self.lanes.is_empty() {
+            ui.weak("No ping, traceroute or DNS monitoring in this period.");
             return;
         }
+        legend_ui(ui);
+        // The period cut to the logs loaded: "All" is unbounded.
+        let (Some(first), Some(last)) = (store.events.first(), store.events.last()) else {
+            return;
+        };
+        let t0 = period.from_ms.max(first.at_ms);
+        let t1 = period.to_ms.min(last.at_ms).max(t0 + 1000);
+        let groups = 1 + self
+            .lanes
+            .windows(2)
+            .filter(|w| w[0].station != w[1].station)
+            .count();
+        let height = HEAD_H + groups as f32 * STATION_H + self.lanes.len() as f32 * ROW_H + AXIS_H;
+        let selected = self
+            .selected
+            .as_ref()
+            .and_then(|s| self.incidents.iter().position(|i| same_incident(s, i)));
         let mut clicked = None;
-        let dated = spans_days(self.incidents.iter().map(|i| i.start_ms));
-        let widths = [
-            16.0,
-            if dated { 140.0 } else { 64.0 },
-            96.0,
-            56.0,
-            160.0,
-            200.0,
-        ];
-        let header = [
-            "",
-            "Time",
-            "Duration",
-            "Type",
-            "Stations",
-            "Targets",
-            "Likely cause",
-        ];
-        table_row(ui, &widths, |ui, col| {
-            ui.weak(header[col]);
-        });
+        let mut zoom = None;
         egui::ScrollArea::vertical()
-            .id_salt("console_incidents")
-            .max_height(150.0)
+            .id_salt("console_chart")
+            .max_height((ui.available_height() - DRAWER_H).max(120.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (i, inc) in self.incidents.iter().enumerate().take(MAX_INCIDENT_ROWS) {
-                    let (mark, color) = severity(inc.scope);
-                    let names = |ids: &mut dyn Iterator<Item = &u32>| {
-                        ids.map(|id| store.name(*id)).collect::<Vec<_>>().join(", ")
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Sense::click_and_drag(),
+                );
+                let painter = ui.painter_at(rect);
+                let left = rect.left() + LABEL_W;
+                let width = (rect.right() - 8.0 - left).max(1.0);
+                let span = (t1 - t0) as f32;
+                let x_of = |ms: i64| left + (ms - t0) as f32 / span * width;
+                let t_of = |x: f32| t0 + (((x - left) / width).clamp(0.0, 1.0) * span) as i64;
+                let top = rect.top() + HEAD_H;
+                let bottom = rect.bottom() - AXIS_H;
+                // (incident, x from, x to)
+                let bands: Vec<(usize, f32, f32)> = self
+                    .incidents
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, inc)| inc.end_ms >= t0 && inc.start_ms <= t1)
+                    .map(|(i, inc)| {
+                        let x0 = x_of(inc.start_ms.max(t0));
+                        (i, x0, x_of(inc.end_ms.min(t1)).max(x0 + 4.0))
+                    })
+                    .collect();
+                for &(i, x0, x1) in &bands {
+                    let color = problem_color(self.incidents[i].problem).gamma_multiply(0.18);
+                    let band = egui::Rect::from_x_y_ranges(x0..=x1, top..=bottom);
+                    painter.rect_filled(band, 3.0, color);
+                }
+                let mut y = top;
+                let mut station = None;
+                // (row top, lane)
+                let mut rows = Vec::with_capacity(self.lanes.len());
+                for lane in &self.lanes {
+                    if station != Some(lane.station) {
+                        station = Some(lane.station);
+                        painter.text(
+                            egui::pos2(rect.left(), y + STATION_H / 2.0),
+                            egui::Align2::LEFT_CENTER,
+                            &store.stations[usize::from(lane.station)].info.id,
+                            egui::FontId::proportional(14.0),
+                            theme::TEXT,
+                        );
+                        y += STATION_H;
+                    }
+                    let name = store.name(lane.target);
+                    let label = if lane.dns {
+                        format!("DNS {name}")
+                    } else {
+                        name.to_string()
                     };
-                    let stations = inc
-                        .stations
-                        .iter()
-                        .map(|s| store.stations[usize::from(*s)].info.id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let cells = [
-                        mark.to_string(),
-                        fmt_time(inc.start_ms, dated, false),
-                        fmt_duration(inc.end_ms - inc.start_ms),
-                        problem_label(inc.problem).to_string(),
-                        stations,
-                        names(&mut inc.targets.iter().chain(&inc.dns_servers)),
-                        inc.headline.clone(),
-                    ];
-                    let selected = self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|s| same_incident(s, inc));
-                    let row = egui::Frame::new()
-                        .fill(if selected {
-                            theme::BG_HOVER
+                    painter.text(
+                        egui::pos2(rect.left() + 14.0, y + ROW_H / 2.0),
+                        egui::Align2::LEFT_CENTER,
+                        truncate(&label, 20),
+                        egui::FontId::monospace(12.0),
+                        theme::TEXT_MUTED,
+                    );
+                    let bar =
+                        egui::Rect::from_x_y_ranges(left..=left + width, y + 5.0..=y + ROW_H - 5.0);
+                    painter.rect_filled(
+                        bar,
+                        2.0,
+                        if lane.answered {
+                            ANSWERING
                         } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .corner_radius(4.0)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            table_row(ui, &widths, |ui, col| {
-                                let text = egui::RichText::new(&cells[col]);
-                                let text = match col {
-                                    0 | 6 => text.color(color),
-                                    1 => text.monospace(),
-                                    _ => text,
-                                };
-                                ui.add(egui::Label::new(text).truncate().selectable(false));
-                            });
-                        })
-                        .response;
-                    let row = ui
-                        .interact(
-                            row.rect,
-                            ui.id().with(("incident", i)),
-                            egui::Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if row.clicked() {
-                        clicked = Some(i);
+                            theme::HINT
+                        },
+                    );
+                    let down = if lane.dns { DNS_FAIL } else { theme::DANGER };
+                    for &(a, b) in lane.down.iter().filter(|(a, b)| *b >= t0 && *a <= t1) {
+                        if !lane.answered {
+                            break;
+                        }
+                        let xa = x_of(a.max(t0));
+                        let xb = x_of(b.min(t1)).max(xa + 2.0);
+                        painter.rect_filled(
+                            egui::Rect::from_x_y_ranges(xa..=xb, bar.y_range()),
+                            1.0,
+                            down,
+                        );
+                    }
+                    rows.push((y, lane));
+                    y += ROW_H;
+                }
+                // Numbers on top: on the second row where they would
+                // overlap, skipped only when both rows are taken there.
+                let mut last_badge = [f32::MIN; 2];
+                for &(i, x0, x1) in &bands {
+                    let is_selected = selected == Some(i);
+                    if is_selected {
+                        let band = egui::Rect::from_x_y_ranges(x0..=x1, top..=bottom);
+                        let stroke = egui::Stroke::new(1.5_f32, theme::ACCENT);
+                        painter.rect_stroke(band, 3.0, stroke, egui::StrokeKind::Outside);
+                    }
+                    let cx = (x0 + x1) / 2.0;
+                    let free = (0..2).find(|r| cx - last_badge[*r] >= 22.0);
+                    let Some(level) = free.or(is_selected.then_some(0)) else {
+                        continue;
+                    };
+                    last_badge[level] = cx;
+                    let center = egui::pos2(cx, rect.top() + 12.0 + level as f32 * 22.0);
+                    let ring = if is_selected {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    painter.circle(
+                        center,
+                        9.0,
+                        theme::BG_SURFACE,
+                        egui::Stroke::new(1.0_f32, ring),
+                    );
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        (i + 1).to_string(),
+                        egui::FontId::proportional(11.0),
+                        ring,
+                    );
+                }
+                time_axis(&painter, t0, t1, bottom, &x_of);
+                // Hover: the incident under the pointer, else the row and time.
+                let band_at = |x: f32| {
+                    bands
+                        .iter()
+                        .filter(|(_, x0, x1)| (*x0..=*x1).contains(&x))
+                        .min_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1)))
+                        .map(|(i, _, _)| *i)
+                };
+                if let Some(pos) = response.hover_pos() {
+                    let hit = (pos.x >= left).then(|| band_at(pos.x)).flatten();
+                    let row = rows.iter().find(|(y, _)| (*y..*y + ROW_H).contains(&pos.y));
+                    let tip = match (hit, row) {
+                        (Some(i), _) => {
+                            let inc = &self.incidents[i];
+                            Some(format!(
+                                "#{} {}\n{} · {}",
+                                i + 1,
+                                inc.headline,
+                                fmt_time(inc.start_ms, false, false),
+                                fmt_duration(inc.end_ms - inc.start_ms)
+                            ))
+                        }
+                        (None, Some((_, lane))) if pos.x >= left => Some(format!(
+                            "{} · {}{}\n{}",
+                            store.stations[usize::from(lane.station)].info.id,
+                            store.name(lane.target),
+                            if lane.answered {
+                                ""
+                            } else {
+                                " · never answered in this period: click for details"
+                            },
+                            fmt_time(t_of(pos.x), false, false)
+                        )),
+                        _ => None,
+                    };
+                    if let Some(tip) = tip {
+                        response.clone().on_hover_text_at_pointer(tip);
+                    }
+                    if response.clicked() {
+                        let silent = row.filter(|(_, l)| !l.answered).and_then(|(_, l)| {
+                            self.silent.iter().find(|inc| touches(inc, l)).cloned()
+                        });
+                        clicked = hit.map(|i| self.incidents[i].clone()).or(silent);
                     }
                 }
-                if self.incidents.len() > MAX_INCIDENT_ROWS {
-                    ui.weak(format!(
-                        "{} more, less severe: narrow the period to see them.",
-                        self.incidents.len() - MAX_INCIDENT_ROWS
-                    ));
+                // Drag across the chart: zoom the period on what it spans.
+                let pointer = response.interact_pointer_pos().or(response.hover_pos());
+                if response.drag_started() {
+                    self.drag_from = pointer.map(|p| p.x.max(left));
+                }
+                if let (Some(x0), Some(p)) = (self.drag_from, pointer) {
+                    let x1 = p.x.clamp(left, left + width);
+                    if response.dragged() {
+                        let span =
+                            egui::Rect::from_x_y_ranges(x0.min(x1)..=x0.max(x1), top..=bottom);
+                        painter.rect_filled(span, 2.0, theme::ACCENT.gamma_multiply(0.15));
+                    }
+                    if response.drag_stopped() {
+                        self.drag_from = None;
+                        if (x1 - x0).abs() > 8.0 {
+                            zoom = Some((t_of(x0.min(x1)), t_of(x0.max(x1))));
+                        }
+                    }
                 }
             });
-        if let Some(inc) = &self.selected {
-            let (_, color) = severity(inc.scope);
-            egui::Frame::new()
-                .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {} · {}",
-                            fmt_time(inc.start_ms, true, false),
-                            fmt_duration(inc.end_ms - inc.start_ms),
-                            inc.headline
-                        ))
-                        .color(color)
-                        .strong(),
-                    );
-                    ui.label(&inc.explanation);
-                });
-        } else {
-            ui.weak("Click an incident for its explanation and the logs around it.");
+        if clicked.is_some() {
+            self.selected = clicked;
         }
-        // The period stays: changing it would reorder the list under the
-        // pointer. The logs scroll to the incident instead.
-        if let Some(i) = clicked {
-            let inc = &self.incidents[i];
-            self.scroll_to = Some(inc.start_ms);
-            self.selected = Some(inc.clone());
+        if let Some((from, to)) = zoom {
+            self.custom_from = fmt_time(from, true, false);
+            // Whole seconds: round the end up so it stays inside.
+            self.custom_to = fmt_time(to + 999, true, false);
+            self.choice = Choice::Custom;
+        }
+        self.drawer_ui(ui, store);
+    }
+
+    /// The selected incident, its neighbours and its raw logs.
+    fn drawer_ui(&mut self, ui: &mut egui::Ui, store: &Store) {
+        let index = self
+            .selected
+            .as_ref()
+            .and_then(|s| self.incidents.iter().position(|i| same_incident(s, i)));
+        let mut go = None;
+        ui.add_space(6.0);
+        theme::card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let Some(inc) = &self.selected else {
+                let silent = match self.lanes.iter().filter(|l| !l.answered).count() {
+                    0 => String::new(),
+                    1 => ", and a host that never answered (grey row)".to_string(),
+                    n => format!(", and {n} hosts that never answered (grey rows)"),
+                };
+                ui.weak(format!(
+                    "{} incidents in this period{silent}. Click a band or a grey row to explain it; drag across the chart to zoom.",
+                    self.incidents.len()
+                ));
+                if !self.incidents.is_empty() && ui.button("First incident").clicked() {
+                    go = Some(0);
+                }
+                return;
+            };
+            let (_, color) = severity(inc.scope);
+            let number = index.map_or(String::new(), |i| format!("#{} ", i + 1));
+            ui.label(
+                egui::RichText::new(format!("{number}{}", inc.headline))
+                    .color(color)
+                    .size(16.0)
+                    .strong(),
+            );
+            let stations = inc
+                .stations
+                .iter()
+                .map(|s| store.stations[usize::from(*s)].info.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let targets = inc
+                .targets
+                .iter()
+                .chain(&inc.dns_servers)
+                .map(|id| store.name(*id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            ui.weak(format!(
+                "{} · {} · {} – {} · {stations} · {targets}",
+                problem_label(inc.problem),
+                fmt_duration(inc.end_ms - inc.start_ms),
+                fmt_time(inc.start_ms, true, false),
+                fmt_time(inc.end_ms, false, false),
+            ));
+            ui.label(&inc.explanation);
+            ui.horizontal(|ui| {
+                let i = index.unwrap_or(0);
+                if ui.add_enabled(index.is_some_and(|i| i > 0), egui::Button::new("Previous")).clicked() {
+                    go = Some(i - 1);
+                }
+                if ui
+                    .add_enabled(index.is_some_and(|i| i + 1 < self.incidents.len()), egui::Button::new("Next"))
+                    .clicked()
+                {
+                    go = Some(i + 1);
+                }
+                if ui.button("Raw logs around it").clicked() {
+                    let which = index.map_or(inc.headline.clone(), |i| format!("incident #{}", i + 1));
+                    self.around = Some((
+                        inc.start_ms - AROUND_INCIDENT_MS,
+                        inc.end_ms + AROUND_INCIDENT_MS,
+                        which,
+                    ));
+                    self.scroll_to = Some(inc.start_ms);
+                    self.view = View::Logs;
+                }
+            });
+        });
+        if let Some(i) = go {
+            self.selected = self.incidents.get(i).cloned();
         }
     }
 
-    fn timeline_ui(&mut self, ui: &mut egui::Ui, store: &Store, period: Period) {
+    fn logs_ui(&mut self, ui: &mut egui::Ui, store: &Store, period: Period) {
         ui.horizontal(|ui| {
-            ui.strong("Timeline");
-            ui.add_space(8.0);
             egui::ComboBox::from_id_salt("console_tool")
                 .selected_text(self.tool.map_or("All tools", tool_label))
                 .show_ui(ui, |ui| {
@@ -633,6 +884,16 @@ impl ConsoleTab {
                     .desired_width(160.0),
             );
             ui.checkbox(&mut self.problems_only, "Problems only");
+            if let Some((_, _, which)) = &self.around {
+                ui.colored_label(theme::ACCENT, format!("Around {which} · ±30 s"));
+                if ui
+                    .small_button("✖")
+                    .on_hover_text("Show the whole period")
+                    .clicked()
+                {
+                    self.around = None;
+                }
+            }
         });
         let key = FilterKey {
             generation: self.generation,
@@ -641,6 +902,7 @@ impl ConsoleTab {
             tool: self.tool,
             target: self.target.trim().to_lowercase(),
             problems_only: self.problems_only,
+            window: self.around.as_ref().map(|(from, to, _)| (*from, *to)),
         };
         if self.rows_key.as_ref() != Some(&key) {
             self.rows = filter_rows(store, &key);
@@ -788,6 +1050,97 @@ fn fmt_duration(ms: i64) -> String {
     }
 }
 
+/// Whether this incident is about this row's station and target.
+fn touches(inc: &Incident, lane: &Lane) -> bool {
+    let targets = if lane.dns {
+        &inc.dns_servers
+    } else {
+        &inc.targets
+    };
+    inc.stations.contains(&lane.station) && targets.contains(&lane.target)
+}
+
+fn problem_color(p: Problem) -> egui::Color32 {
+    match p {
+        Problem::Loss => theme::DANGER,
+        Problem::Latency => theme::WARN,
+        Problem::Dns => DNS_FAIL,
+    }
+}
+
+fn legend_ui(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        for (color, text) in [
+            (ANSWERING, "Answering"),
+            (theme::DANGER, "Lost"),
+            (DNS_FAIL, "DNS failure"),
+            (theme::HINT, "Never answered"),
+            (theme::WARN, "Latency spike (band)"),
+        ] {
+            ui.label(egui::RichText::new("■").color(color));
+            ui.weak(text);
+            ui.add_space(8.0);
+        }
+    });
+}
+
+/// At most `max` characters, with an ellipsis when cut.
+fn truncate(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+/// Local time ticks under the chart, about eight of them.
+fn time_axis(painter: &egui::Painter, t0: i64, t1: i64, y: f32, x_of: &dyn Fn(i64) -> f32) {
+    const STEPS_S: [i64; 13] = [
+        10,
+        30,
+        60,
+        120,
+        300,
+        600,
+        900,
+        1800,
+        3600,
+        3 * 3600,
+        6 * 3600,
+        12 * 3600,
+        86_400,
+    ];
+    let span_s = (t1 - t0) / 1000;
+    let step = STEPS_S
+        .into_iter()
+        .find(|s| span_s / s <= 8)
+        .unwrap_or(7 * 86_400)
+        * 1000;
+    let format = match step {
+        ..60_000 => "%H:%M:%S",
+        86_400_000.. => "%m-%d",
+        _ if spans_days([t0, t1].into_iter()) => "%m-%d %H:%M",
+        _ => "%H:%M",
+    };
+    let mut t = (t0.div_euclid(step) + 1) * step;
+    while t <= t1 {
+        let x = x_of(t);
+        painter.line_segment(
+            [egui::pos2(x, y), egui::pos2(x, y + 4.0)],
+            egui::Stroke::new(1.0_f32, theme::BORDER),
+        );
+        if let Some(local) = local_time(t) {
+            painter.text(
+                egui::pos2(x, y + 5.0),
+                egui::Align2::CENTER_TOP,
+                local.format(format).to_string(),
+                egui::FontId::proportional(11.0),
+                theme::TEXT_MUTED,
+            );
+        }
+        t += step;
+    }
+}
+
 fn is_problem(e: &LogEvent) -> bool {
     matches!(e.kind, Kind::Lost | Kind::DnsFail)
 }
@@ -795,13 +1148,12 @@ fn is_problem(e: &LogEvent) -> bool {
 fn filter_rows(store: &Store, key: &FilterKey) -> Vec<u32> {
     // Few target names: test each once.
     let mut matches: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
-    let first = store
-        .events
-        .partition_point(|e| e.at_ms < key.period.from_ms);
+    let (from_ms, to_ms) = key.window.unwrap_or((key.period.from_ms, key.period.to_ms));
+    let first = store.events.partition_point(|e| e.at_ms < from_ms);
     store.events[first..]
         .iter()
         .enumerate()
-        .take_while(|(_, e)| e.at_ms <= key.period.to_ms)
+        .take_while(|(_, e)| e.at_ms <= to_ms)
         .filter(|(_, e)| {
             key.visible
                 .get(usize::from(e.station))
@@ -834,7 +1186,7 @@ fn message(store: &Store, e: &LogEvent) -> String {
     let ms = |rtt_us: u32| f64::from(rtt_us) / 1000.0;
     match e.kind {
         Kind::Ok { rtt_us } if e.tool == Tool::DnsMonitor => {
-            format!("OK  {:.1} ms  → {text}", ms(rtt_us))
+            format!("OK  {:.1} ms  {text}", ms(rtt_us))
         }
         Kind::Ok { rtt_us } => format!("{hop}OK  {:.1} ms", ms(rtt_us)),
         Kind::Lost if e.tool == Tool::Ping && !text.is_empty() => format!("LOST  {text}"),

@@ -10,7 +10,7 @@ use crate::logzip::StationInfo;
 mod incidents;
 mod parse;
 
-pub use incidents::{incidents, Incident, Problem, Scope, Thresholds};
+pub use incidents::{incidents, lanes, Incident, Lane, Problem, Scope, Thresholds};
 pub use parse::Fallback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -338,6 +338,47 @@ mod tests {
             local,
             source_id: id.into(),
         }
+    }
+
+    /// testdata/console: every incident the demo zips are meant to show.
+    #[test]
+    fn demo_zips_show_one_incident_of_each_kind() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/console");
+        let mut zips: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "zip"))
+            .map(|p| Arc::new(crate::logzip::read_zip(&p).unwrap()))
+            .collect();
+        zips.sort_by(|a, b| a.station.id.cmp(&b.station.id));
+        let me = station("ANALYST", "+01:00", true).info;
+        let store = build("", me, &zips, false);
+        let visible = vec![true; store.stations.len()];
+        let mut found = incidents(&store, &visible, i64::MIN, i64::MAX, &Thresholds::default());
+        found.sort_by_key(|i| i.start_ms);
+        let headlines: Vec<&str> = found.iter().map(|i| i.headline.as_str()).collect();
+        assert_eq!(
+            headlines,
+            [
+                "Never answered",
+                "Network shared by WS-01, WS-02 · from hop 1",
+                "Upstream of SRV-DC-01, WS-01, WS-02 · from hop 1",
+                "WS-01's connection (first hop down)",
+                "Past hop 1 from WS-02",
+                "SRV-DC-01's connection",
+                "Path from WS-01, WS-02 to 1.1.1.1 · from hop 3",
+                "8.8.8.8 or its network",
+                "Path from WS-02 to srv-dc-01",
+                "prn-acct-01 or the path to it",
+                "DNS server 10.10.0.10",
+                "DNS resolution",
+                "Path from WS-01 to 8.8.8.8",
+                "Path from WS-02 to 1.1.1.1",
+                "Path from WS-02 to 8.8.8.8",
+                "Path from WS-02 to 8.8.8.8",
+            ]
+        );
+        assert_eq!(found[12].problem, Problem::Latency);
     }
 
     fn file(sub: &str, name: &str, content: &str) -> (String, String, String) {
