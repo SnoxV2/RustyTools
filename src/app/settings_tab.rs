@@ -14,6 +14,8 @@ pub(super) struct SettingsTab {
     delete_all_confirm: bool,
     /// "Remove all traces and quit" two-step confirmation.
     wipe_confirm: bool,
+    /// "Reset settings to defaults" two-step confirmation.
+    reset_confirm: bool,
     message: Option<String>,
     /// The latest release, once checked.
     release: Option<Release>,
@@ -156,47 +158,108 @@ impl SettingsTab {
 
     /// `busy`: a session is running and keeps its log files open, so
     /// deleting logs must wait for it to end.
+    pub(super) fn on_exported(&mut self, message: String) {
+        self.message = Some(message);
+    }
+
     pub(super) fn ui(&mut self, ctx: &egui::Context, shared: &mut Shared, busy: bool) {
         egui::CentralPanel::default()
             .frame(crate::theme::central_frame())
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.heading("Settings");
-                ui.add_space(10.0);
-                self.update_ui(ui, ctx, shared, busy);
+                // The page outgrows a small window: let it scroll.
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        ui.heading("Settings");
+                        ui.add_space(10.0);
+                        self.update_ui(ui, ctx, shared, busy);
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                self.log_folder_ui(ui, shared);
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        self.log_folder_ui(ui, shared);
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("Danger zone")
-                        .color(theme::DANGER)
-                        .strong(),
-                );
-                self.delete_all_ui(ui, shared, busy);
-                ui.add_space(12.0);
-                self.wipe_ui(ui, ctx, shared, busy);
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Danger zone")
+                                .color(theme::DANGER)
+                                .strong(),
+                        );
+                        self.delete_all_ui(ui, shared, busy);
+                        ui.add_space(12.0);
+                        self.wipe_ui(ui, ctx, shared, busy);
 
-                ui.add_space(16.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.weak(format!(
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.weak(format!(
                 "Settings are saved automatically and persist across restarts.\nConfig file: {}",
                 settings::config_path().display()
             ));
-                for msg in [&self.message, &shared.save_error].into_iter().flatten() {
-                    ui.add_space(6.0);
-                    ui.colored_label(theme::DANGER, msg);
-                }
+                        ui.add_space(6.0);
+                        self.reset_ui(ui, shared, busy);
+                        for msg in [&self.message, &shared.save_error].into_iter().flatten() {
+                            ui.add_space(6.0);
+                            ui.colored_label(theme::DANGER, msg);
+                        }
+                    });
             });
     }
 
+    /// Every setting back to its default; log files are neither deleted nor moved.
+    fn reset_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared, busy: bool) {
+        if !self.reset_confirm {
+            if ui
+                .add_enabled(!busy, egui::Button::new("↺ Reset settings to defaults"))
+                .on_hover_text("Log files are not deleted or moved")
+                .on_disabled_hover_text("Stop the running sessions first")
+                .clicked()
+            {
+                self.reset_confirm = true;
+            }
+            return;
+        }
+        let defaults = settings::AppConfig::default();
+        ui.colored_label(
+            theme::WARN,
+            format!(
+                "Reset every setting? The log folder becomes {} and the station ID the computer name. Existing log files stay where they are.",
+                defaults.log_dir
+            ),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Yes, reset").clicked() {
+                shared.config = defaults;
+                shared.config_changed();
+                self.message = None;
+                self.reset_confirm = false;
+            }
+            if ui.button("Cancel").clicked() {
+                self.reset_confirm = false;
+            }
+        });
+    }
+
     fn log_folder_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared) {
+        ui.label("Station ID:");
+        // Only shown while the field is empty, when the name is the hostname.
+        let hostname = shared.config.station_name();
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut shared.config.station_id)
+                    .hint_text(hostname)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(240.0),
+            )
+            .changed()
+        {
+            shared.config_changed();
+        }
+        ui.weak("Names this PC in log exports and in the Console. Empty: the computer name.");
+        ui.add_space(10.0);
         ui.label("Log folder:");
         ui.horizontal(|ui| {
             if ui
@@ -225,6 +288,9 @@ impl SettingsTab {
                 let _ = std::fs::create_dir_all(path);
                 util::open_in_file_manager(path);
             }
+            if ui.button("📦 Export logs (zip)").clicked() && super::export_logs(shared) {
+                self.message = Some("Exporting logs…".to_string());
+            }
         });
         ui.weak(
             "Subfolders are created automatically inside the log folder. \
@@ -242,6 +308,7 @@ impl SettingsTab {
                 ("mtu", "📏 MTU test"),
                 ("speedtest", "🚀 Speedtest"),
                 ("netconfig", "🖧 Network config"),
+                (util::IMPORTS, "📥 Imported PCs"),
             ] {
                 if ui.button(label).clicked() {
                     match util::ensure_log_dir(&shared.config.log_dir, sub) {
@@ -255,7 +322,8 @@ impl SettingsTab {
 
     fn delete_all_ui(&mut self, ui: &mut egui::Ui, shared: &mut Shared, busy: bool) {
         ui.weak(
-            "Delete every log file written by RustyTools. Folders are removed only when empty.",
+            "Delete every log file written by RustyTools, the imported PCs of the Console included. \
+             Folders are removed only when empty.",
         );
         ui.add_space(4.0);
         if self.delete_all_confirm {

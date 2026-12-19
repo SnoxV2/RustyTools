@@ -309,7 +309,7 @@ fn log_result(file: &mut File, r: &SpeedResult) {
     let _ = writeln!(
         file,
         "{};{};{};{};{};{};{};{};{};{};{};{};{}",
-        util::now_str(),
+        util::now_log_str(),
         r.server,
         r.test,
         mbps(r.download_bps),

@@ -16,6 +16,7 @@ use crate::settings::AppConfig;
 use crate::{ping, theme, traceroute, util};
 
 mod arp_tab;
+mod console_tab;
 mod dns_tab;
 mod home_tab;
 mod mtu_tab;
@@ -28,6 +29,7 @@ mod speedtest_tab;
 mod trace_tab;
 
 use arp_tab::ArpTab;
+use console_tab::ConsoleTab;
 use dns_tab::DnsTab;
 use home_tab::HomeTab;
 use mtu_tab::MtuTab;
@@ -53,10 +55,16 @@ pub enum Event {
     PublicIp(crate::publicip::PublicIpReport),
     Home(crate::home::HomeReport),
     Update(crate::update::UpdateEvent),
+    Console(crate::console::LoadEvent),
+    /// Result of a log export.
+    Exported(String),
 }
 
 /// How long the settings must stay unchanged before they are written.
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+/// Room kept at the bottom of the rail for Settings and the version.
+const NAV_BOTTOM_HEIGHT: f32 = 60.0;
 
 /// One navigation entry: page, icon, label.
 type NavItem = (Tab, &'static str, &'static str);
@@ -73,6 +81,7 @@ enum Tab {
     Packet,
     NetConfig,
     PublicIp,
+    Console,
     Settings,
 }
 
@@ -92,6 +101,8 @@ struct Shared {
     /// Log subfolder whose deletion awaits confirmation (one at a time).
     delete_confirm: Option<&'static str>,
     logs_message: Option<String>,
+    /// A log export is being written.
+    exporting: bool,
 }
 
 impl Shared {
@@ -418,6 +429,7 @@ pub struct RustyToolsApp {
     packet: PacketTab,
     net: NetTab,
     public_ip: PublicIpTab,
+    console: ConsoleTab,
     settings: SettingsTab,
     /// Logo texture, built once from the rendered RGBA buffer.
     logo_tex: egui::TextureHandle,
@@ -447,6 +459,7 @@ impl RustyToolsApp {
                 ifaces: gather_ifaces(),
                 delete_confirm: None,
                 logs_message: None,
+                exporting: false,
             },
             home: HomeTab::default(),
             ping: PingTab::default(),
@@ -458,6 +471,7 @@ impl RustyToolsApp {
             packet: PacketTab::default(),
             net: NetTab::default(),
             public_ip: PublicIpTab::default(),
+            console: ConsoleTab::default(),
             settings: SettingsTab::default(),
             logo_tex,
         }
@@ -477,6 +491,12 @@ impl RustyToolsApp {
                 Event::PublicIp(report) => self.public_ip.on_report(report),
                 Event::Home(report) => self.home.on_report(report),
                 Event::Update(ev) => self.settings.on_update(ev),
+                Event::Console(ev) => self.console.on_event(ev, &self.shared),
+                Event::Exported(message) => {
+                    self.shared.exporting = false;
+                    self.settings.on_exported(message.clone());
+                    self.console.on_exported(message);
+                }
             }
         }
     }
@@ -493,6 +513,8 @@ impl RustyToolsApp {
             || self.net.is_busy()
             || self.public_ip.is_busy()
             || self.home.is_busy()
+            || self.console.is_busy()
+            || self.shared.exporting
     }
 
     /// Logo, the pages in two groups, then Settings and the version at the
@@ -536,6 +558,7 @@ impl RustyToolsApp {
                     (Tab::Dns, "🌐", "DNS"),
                     (Tab::PublicIp, "🌍", "Public IP"),
                     (Tab::Packet, "📨", "Packet sender"),
+                    (Tab::Console, "📋", "Console"),
                 ],
             ),
             (
@@ -546,15 +569,21 @@ impl RustyToolsApp {
                 ],
             ),
         ];
-        for (title, items) in groups {
-            nav_section(ui, title);
-            for &(tab, icon, label) in items {
-                if nav_item(ui, self.tab == tab, icon, label) {
-                    self.tab = tab;
+        // Scrolls in a short window instead of running under Settings.
+        egui::ScrollArea::vertical()
+            .id_salt("nav_groups")
+            .max_height((ui.available_height() - NAV_BOTTOM_HEIGHT).max(0.0))
+            .show(ui, |ui| {
+                for (title, items) in groups {
+                    nav_section(ui, title);
+                    for &(tab, icon, label) in items {
+                        if nav_item(ui, self.tab == tab, icon, label) {
+                            self.tab = tab;
+                        }
+                    }
+                    ui.add_space(14.0);
                 }
-            }
-            ui.add_space(14.0);
-        }
+            });
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(2.0);
@@ -631,6 +660,7 @@ impl eframe::App for RustyToolsApp {
             Tab::Packet => self.packet.ui(ctx, shared),
             Tab::NetConfig => self.net.ui(ctx, shared),
             Tab::PublicIp => self.public_ip.ui(ctx, shared),
+            Tab::Console => self.console.ui(ctx, shared),
             Tab::Settings => self.settings.ui(ctx, shared, busy),
         }
         if let Some(due_in) = self.shared.save_config(false) {
@@ -711,6 +741,34 @@ fn run_button(ui: &mut egui::Ui, running: bool, start_label: &str) -> bool {
     };
     let button = egui::Button::new(egui::RichText::new(label).color(text).strong()).fill(fill);
     ui.add_sized([ui.available_width(), 34.0], button).clicked()
+}
+
+/// Asks where to save, then zips every log in the background (Settings and
+/// Console); `Event::Exported` brings the result. False when cancelled.
+fn export_logs(shared: &mut Shared) -> bool {
+    let station = crate::logzip::StationInfo::this_pc(&shared.config);
+    let Some(dest) = rfd::FileDialog::new()
+        .set_title("Export logs")
+        .set_file_name(crate::logzip::default_file_name(
+            &station,
+            chrono::Utc::now(),
+        ))
+        .add_filter("Zip", &["zip"])
+        .save_file()
+    else {
+        return false;
+    };
+    shared.exporting = true;
+    let log_dir = shared.config.log_dir.clone();
+    let tx = shared.tx.clone();
+    std::thread::spawn(move || {
+        let message = match crate::logzip::export_zip(&log_dir, &dest, &station) {
+            Ok(n) => format!("{n} log files exported to {}", dest.display()),
+            Err(e) => e,
+        };
+        let _ = tx.send(Event::Exported(message));
+    });
+    true
 }
 
 /// Small caps title of a group of navigation entries.

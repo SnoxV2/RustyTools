@@ -308,7 +308,7 @@ pub fn export(
     let dir = util::ensure_log_dir(log_dir, "arp")
         .map_err(|e| format!("failed to create log directory: {e}"))?;
     let path = dir.join(format!("arp_{}.txt", util::now_file_str()));
-    let mut s = format!("ARP TABLE — generated {}\n\n", util::now_str());
+    let mut s = format!("ARP TABLE — generated {}\n\n", util::now_log_str());
     s.push_str(&format!(
         "{:<40} {:<18} {:<30} {:<10} {}\n",
         "IP", "MAC", "Vendor", "Interface", "State"

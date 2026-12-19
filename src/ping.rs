@@ -136,10 +136,12 @@ fn worker(
     let ip = match util::resolve_host(&target) {
         Ok(ip) => ip,
         Err(e) => {
-            let timestamp = util::now_str();
+            let now = chrono::Local::now();
+            let timestamp = util::display_time(&now);
             let _ = writeln!(
                 file,
-                "{timestamp};{target};;0;ERROR: {};;",
+                "{};{target};;0;ERROR: {};;",
+                util::log_time(&now),
                 e.replace(';', ",")
             );
             let _ = tx.send(Event::Ping(PingEvent {
@@ -156,7 +158,9 @@ fn worker(
 
     let mut prev_rtt: Option<Duration> = None;
     probe_loop(ip, interval, timeout, backend, &stop, |seq, at, result| {
-        let timestamp = util::now_str();
+        let now = chrono::Local::now();
+        let timestamp = util::display_time(&now);
+        let logged = util::log_time(&now);
         let status = match result {
             Ok(rtt) => {
                 let jitter = prev_rtt.map(|p| rtt.abs_diff(p));
@@ -170,17 +174,17 @@ fn worker(
 
         let log_line = match &status {
             PingStatus::Ok { rtt, jitter } => format!(
-                "{timestamp};{target};{ip};{seq};OK;{:.3};{}",
+                "{logged};{target};{ip};{seq};OK;{:.3};{}",
                 rtt.as_secs_f64() * 1000.0,
                 jitter
                     .map(|j| format!("{:.3}", j.as_secs_f64() * 1000.0))
                     .unwrap_or_default()
             ),
-            PingStatus::Timeout => format!("{timestamp};{target};{ip};{seq};TIMEOUT;;"),
-            PingStatus::TooBig => format!("{timestamp};{target};{ip};{seq};TOO_BIG;;"),
+            PingStatus::Timeout => format!("{logged};{target};{ip};{seq};TIMEOUT;;"),
+            PingStatus::TooBig => format!("{logged};{target};{ip};{seq};TOO_BIG;;"),
             PingStatus::Error(msg) => {
                 format!(
-                    "{timestamp};{target};{ip};{seq};ERROR: {};;",
+                    "{logged};{target};{ip};{seq};ERROR: {};;",
                     msg.replace(';', ",")
                 )
             }

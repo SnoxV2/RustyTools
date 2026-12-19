@@ -268,7 +268,7 @@ impl Search<'_> {
         let _ = writeln!(
             self.file,
             "{};{};{};{payload};{};{attempt};{result};{rtt}",
-            util::now_str(),
+            util::now_log_str(),
             self.params.target,
             self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             payload + ICMP_OVERHEAD,

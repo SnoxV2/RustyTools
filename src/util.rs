@@ -2,11 +2,23 @@ use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Human-readable timestamp for log lines: 2026-06-11 14:03:27.123
+/// Human-readable timestamp for the screen: 2026-06-11 14:03:27.123
 pub fn now_str() -> String {
-    chrono::Local::now()
-        .format("%Y-%m-%d %H:%M:%S%.3f")
-        .to_string()
+    display_time(&chrono::Local::now())
+}
+
+pub fn display_time(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+}
+
+/// Timestamp for log files, with the UTC offset so that logs from PCs in
+/// other time zones (or across a DST change) line up: 2026-06-11 14:03:27.123 +02:00
+pub fn log_time(t: &chrono::DateTime<chrono::Local>) -> String {
+    t.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+}
+
+pub fn now_log_str() -> String {
+    log_time(&chrono::Local::now())
 }
 
 /// Compact timestamp for file names: 20260611_140327123 (milliseconds, so
@@ -144,11 +156,33 @@ pub fn clear_log_files(base: &str, sub: &str) -> Result<usize, String> {
     Ok(deleted)
 }
 
+/// Every log file we wrote under `base`, with its subfolder.
+pub(crate) fn log_files(base: &str) -> Vec<(&'static str, PathBuf)> {
+    let dir = PathBuf::from(if base.trim().is_empty() {
+        "logs"
+    } else {
+        base.trim()
+    });
+    let mut files = Vec::new();
+    for (sub, _) in LOG_FILES {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_our_log(sub, &entry.file_name().to_string_lossy()) {
+                files.push((sub, path));
+            }
+        }
+    }
+    files
+}
+
 /// The log files each feature writes: (subfolder, file name prefixes).
 const LOG_FILES: [(&str, &[&str]); 8] = [
     ("ping", &["ping_"]),
     ("traceroute", &["discovery_", "mtr_"]),
-    ("dns", &["dns_"]),
+    ("dns", &["dns_", "dnsmon_"]),
     ("arp", &["arp_"]),
     ("netconfig", &["netconfig_"]),
     ("packet", &["packet_"]),
@@ -158,7 +192,7 @@ const LOG_FILES: [(&str, &[&str]); 8] = [
 
 /// Whether `name` is a log file we write in the `sub` log subfolder. The log
 /// folder is user-chosen, so nothing else may ever be deleted from it.
-fn is_our_log(sub: &str, name: &str) -> bool {
+pub(crate) fn is_our_log(sub: &str, name: &str) -> bool {
     let prefix_ok = LOG_FILES
         .iter()
         .filter(|(s, _)| *s == sub)
@@ -185,8 +219,28 @@ pub fn delete_log_dir(base: &str) -> Result<(), String> {
         // Non-recursive on purpose: fails (and is ignored) when other files remain.
         let _ = std::fs::remove_dir(dir.join(sub));
     }
+    // Imported PCs: only the zips the Console copied there.
+    let imports = dir.join(IMPORTS);
+    if let Ok(entries) = std::fs::read_dir(&imports) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_our_import(&entry.file_name().to_string_lossy()) {
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&imports);
     let _ = std::fs::remove_dir(&dir);
     Ok(())
+}
+
+/// Subfolder of the log folder where the Console keeps imported PCs' zips.
+pub(crate) const IMPORTS: &str = "imports";
+
+/// A zip the Console import copied (others there were put by hand).
+pub(crate) fn is_our_import(name: &str) -> bool {
+    name.starts_with("import_") && name.ends_with(".zip")
 }
 
 /// Builds a system command. On Windows, without a console window and by full
@@ -283,6 +337,24 @@ pub fn open_in_file_manager(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_time_carries_the_utc_offset() {
+        use chrono::TimeZone;
+        let t = chrono::FixedOffset::east_opt(3600)
+            .unwrap()
+            .with_ymd_and_hms(2026, 12, 6, 15, 30, 4)
+            .unwrap()
+            + chrono::Duration::milliseconds(123);
+        let s = log_time(&t.with_timezone(&chrono::Local));
+        let back = chrono::DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.3f %:z").unwrap();
+        assert_eq!(back, t, "{s}");
+        let s = now_log_str();
+        assert!(
+            chrono::DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S%.3f %:z").is_ok(),
+            "{s}"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

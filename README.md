@@ -14,9 +14,10 @@ egui) for **Windows, macOS and Linux**.
 | 🗺 **Traceroute** | MTR-style: every hop probed live (loss, latency, jitter), path re-checked every 60 s, ICMP rate-limiting flagged. |
 | 📏 **MTU test** | Finds the path MTU and the TCP MSS to set on your router, and names the likely cause (PPPoE, VPN…). |
 | 🚀 **Speedtest** | Download, upload and latency with iperf3: public French servers or your own. Latency under load (bufferbloat), UDP at a set rate (loss, jitter), both directions at once. Server mode tests between two PCs running RustyTools, nothing else to install. |
-| 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. |
+| 🌐 **DNS** | Compares the system resolver with custom servers. A, AAAA, CNAME, MX, NS, TXT, SOA, SRV, PTR. Monitoring mode repeats the queries and logs every answer. |
 | 🌍 **Public IP** | The IPv4 and IPv6 the Internet sees (ipify), or any address: reverse DNS, operator and prefix (RIPEstat), network, registration country and abuse contact (RDAP), NAT or not. |
 | 📨 **Packet sender** | UDP datagrams or TCP connections to any host and port. |
+| 📋 **Console** | The logs of this PC and of other PCs (imported from their export zip) on one timeline: a row per station and target, losses in red, DNS failures in blue. Incidents are numbered bands, each with the likely source in a few words and a full explanation (several PCs at once, one PC, one target, past a given traceroute hop, DNS…). Drag across the timeline to zoom in. The **Raw logs** tab shows the lines of any period, or of the 30 s around an incident. |
 | 📇 **ARP** | Neighbor table, subnet ICMP scan, MAC vendor lookup (offline database, or macvendors.com with the OUI prefix only). |
 | 🖧 **Network config** | Interfaces, DNS, gateways and routing table, exportable as a report. |
 
@@ -27,6 +28,18 @@ interface or source IP (**Advanced** section).
   <img src="docs/screenshots/mtu.png" alt="MTU test result" width="49%">
   <img src="docs/screenshots/dns.png" alt="DNS comparison" width="49%">
 </p>
+
+### Console
+
+Three PCs' logs in one place. Here two workstations lose every target at once while the server still reaches them, so the fault is on equipment the two share:
+
+![Console timeline with an incident explained](docs/screenshots/console.png)
+
+The raw lines around that incident, from every station:
+
+![Console raw logs around an incident](docs/screenshots/console-logs.png)
+
+These screenshots use the demo logs in [testdata/console](testdata/console), which you can import to try the Console.
 
 ## Download
 
@@ -65,9 +78,15 @@ and `cargo test` on all three systems.
 - **Windows firewall**: only the Speedtest server mode asks for access, since
   it listens for the other PC (port 5201 by default). Every other tool only
   sends and reads the replies.
-- **Logs**: every tool writes timestamped files to `Documents/RustyTools/logs`
-  (changeable in Settings). Settings can also delete them, or remove every
-  file RustyTools wrote and quit.
+- **Logs**: every tool writes timestamped files to `%LOCALAPPDATA%\RustyTools\logs`
+  on Windows, `~/Library/Logs/RustyTools` on macOS and `~/.local/state/rustytools`
+  on Linux (changeable in Settings, which also opens the folder). Each line
+  carries its UTC offset, so logs from PCs in other time zones line up.
+  **Export logs (zip)** in Settings or the Console packs them with the
+  **Station ID** of the PC, to import in another PC's Console. Imported zips
+  are kept in the `imports` subfolder and loaded again at every start, so
+  PCs can be added over time (a zip dropped there by hand works too). Settings
+  can also delete them, or remove every file RustyTools wrote and quit.
 - **Speedtest** uses a lot of data (about 1.5 GB at 1 Gbit/s with the 10 s
   default). iperf3 Auto needs outbound TCP 5200–5240 and 9200–9240. Server
   mode listens on TCP 5201 (IPv4) and answers anyone who can reach it: stop

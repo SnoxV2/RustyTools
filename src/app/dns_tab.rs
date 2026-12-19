@@ -11,6 +11,9 @@ use super::{
 use crate::dns::{self, DnsAnswer, DnsEvent};
 use crate::theme;
 
+/// Answers kept on screen while monitoring (the CSV keeps them all).
+const MAX_MONITOR_ROWS: usize = 500;
+
 #[derive(Default)]
 pub(super) struct DnsTab {
     targets_text: String,
@@ -18,6 +21,9 @@ pub(super) struct DnsTab {
     running: bool,
     error: Option<String>,
     log_file: Option<PathBuf>,
+    /// Repeat the queries until stopped (monitoring mode).
+    monitor: bool,
+    session: Option<dns::DnsSession>,
     source: SourceUi,
     /// Servers the system resolver queried during the last run.
     system_servers: Option<Vec<IpAddr>>,
@@ -31,8 +37,17 @@ impl DnsTab {
     pub(super) fn on_event(&mut self, ev: DnsEvent) {
         match ev {
             DnsEvent::SystemServers(ips) => self.system_servers = Some(ips),
-            DnsEvent::Answer(answer) => self.results.push(answer),
-            DnsEvent::Done => self.running = false,
+            DnsEvent::Answer(answer) => {
+                self.results.push(answer);
+                if self.monitor && self.results.len() > MAX_MONITOR_ROWS {
+                    let extra = self.results.len() - MAX_MONITOR_ROWS;
+                    self.results.drain(..extra);
+                }
+            }
+            DnsEvent::Done => {
+                self.running = false;
+                self.session = None;
+            }
         }
     }
 
@@ -67,10 +82,14 @@ impl DnsTab {
             use_system: shared.config.dns_use_system,
             custom,
             source,
+            repeat: self.monitor.then(|| {
+                std::time::Duration::from_secs_f32(shared.config.dns_monitor_interval_s.max(1.0))
+            }),
         };
         match dns::start(params, &shared.config.log_dir, shared.tx.clone()) {
-            Ok(path) => {
-                self.log_file = Some(path);
+            Ok(session) => {
+                self.log_file = Some(session.log_file.clone());
+                self.session = Some(session);
                 self.running = true;
             }
             Err(e) => self.error = Some(e),
@@ -163,14 +182,40 @@ impl DnsTab {
         ui.add_space(10.0);
 
         ui.add_enabled_ui(!running, |ui| {
-            if run_button(ui, false, "🔍 Resolve") {
-                self.start(shared);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.monitor, "Monitor every")
+                    .on_hover_text(
+                        "Repeat the queries until stopped and log every answer to a CSV, so that DNS failures show in the Console next to ping losses.",
+                    );
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut shared.config.dns_monitor_interval_s)
+                            .range(1.0..=3600.0)
+                            .suffix(" s"),
+                    )
+                    .changed()
+                {
+                    shared.config_changed();
+                }
+            });
+        });
+        let monitoring = running && self.monitor;
+        ui.add_enabled_ui(!running || monitoring, |ui| {
+            if run_button(ui, monitoring, "🔍 Resolve") {
+                match &self.session {
+                    Some(session) if monitoring => session.stop(),
+                    _ => self.start(shared),
+                }
             }
         });
         if running {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("resolving…");
+                ui.label(if monitoring {
+                    "monitoring…"
+                } else {
+                    "resolving…"
+                });
             });
         }
         error_label(ui, self.error.as_deref());

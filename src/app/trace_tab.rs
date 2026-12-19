@@ -245,7 +245,15 @@ fn target_table(ui: &mut egui::Ui, state: &TraceTargetState, running: bool) {
         .min_col_width(52.0)
         .show(ui, |ui| {
             for header in [
-                "Hop", "Host", "Loss", "Sent", "Last", "Avg", "Best", "Worst", "Jitter",
+                "Hop",
+                "Host",
+                "Loss",
+                "Received/Sent",
+                "Last",
+                "Avg",
+                "Best",
+                "Worst",
+                "Jitter",
             ] {
                 ui.strong(header);
             }
@@ -263,7 +271,11 @@ fn target_table(ui: &mut egui::Ui, state: &TraceTargetState, running: bool) {
                 .iter()
                 .map(|s| s.filter(|s| s.sent > 0).map(Stats::loss_pct))
                 .collect();
-            let rows = state.hops.iter().zip(stats).zip(carried_loss(&losses));
+            let rows = state
+                .hops
+                .iter()
+                .zip(stats)
+                .zip(traceroute::carried_loss(&losses));
             for ((info, stats), carried) in rows {
                 let hostname = info.ip.and_then(|ip| state.hostnames.get(&ip));
                 hop_row(ui, info, hostname, stats, carried);
@@ -317,46 +329,10 @@ fn hop_row(
             ui.colored_label(loss_color(loss), format!("{loss:.1} %"));
         }
     }
-    ui.label(stats.sent.to_string());
+    ui.label(format!("{}/{}", stats.received, stats.sent));
     ui.label(fmt_ms_opt(stats.last_rtt));
     ui.label(fmt_ms_opt(stats.avg_rtt()));
     ui.label(fmt_ms_opt(stats.min_rtt));
     ui.label(fmt_ms_opt(stats.max_rtt));
     ui.label(fmt_ms_opt(stats.avg_jitter()));
-}
-
-/// For each hop, the loss that carries on to every later hop (the minimum
-/// from this hop to the destination). Real loss at a router also hits all
-/// the hops behind it; loss seen only at one intermediate hop is that router
-/// rate-limiting its own ICMP replies. Silent hops (`None`) are skipped.
-fn carried_loss(losses: &[Option<f64>]) -> Vec<Option<f64>> {
-    let mut min_after = f64::INFINITY;
-    let mut out: Vec<Option<f64>> = losses
-        .iter()
-        .rev()
-        .map(|loss| {
-            loss.map(|l| {
-                min_after = min_after.min(l);
-                min_after
-            })
-        })
-        .collect();
-    out.reverse();
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn loss_only_on_an_intermediate_hop_is_not_carried() {
-        // Hop 2 drops replies (rate limit), hop 3 silent, destination fine.
-        let carried = carried_loss(&[Some(0.0), Some(40.0), None, Some(0.0)]);
-        assert_eq!(carried, vec![Some(0.0), Some(0.0), None, Some(0.0)]);
-
-        // Real loss from hop 2 onwards carries to the destination.
-        let carried = carried_loss(&[Some(0.0), Some(12.0), Some(15.0), Some(10.0)]);
-        assert_eq!(carried, vec![Some(0.0), Some(10.0), Some(10.0), Some(10.0)]);
-    }
 }
